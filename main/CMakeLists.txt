@@ -13,10 +13,20 @@ idf_component_register(
         "editor_ui.c"
         "reader_engine.c"
         "bookmarks.c"
+        "wifi_manager.c"
+        "wifi_portal.c"
+        "google_auth.c"
+        "google_client.c"
+        "gemini_kanji.c"
     REQUIRES
         md4c
         bt
         esp_hid
+        esp_wifi
+        esp_http_client
+        esp_http_server
+        esp-tls
+        mbedtls
         esp_system
         esp_event
         nvs_flash

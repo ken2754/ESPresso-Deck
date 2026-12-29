@@ -33,5 +33,5 @@
 1. **Phase 1**: BSP 移植、4方向回転＋網掛けグラフィクス、`fonts` パーティション + L1/L2 キャッシュ、SD ストレージ基盤
 2. **Phase 2**: NimBLE `esp_hidh` (ZMK NKRO/6KRO + US 配列)、EN/かな/カナ入力エンジン、PSRAM Gap Buffer エディタ、非同期 Partial Refresh
 3. **Phase 3**: `md4c` による Markdown レンダリング、日本語禁則処理、ページネーション・しおり、ロータリー単体リーダー操作
-4. **Phase 4**: オンデマンド Wi-Fi + Gemini API (`gemini-3.5-flash-lite` / `gemini-helium`) による段落/全体チャンク漢字変換＋履歴バックアップ
+4. **Phase 4**: オンデマンド Wi-Fi + Gemini API (`gemini-3.8-flash` / `gemini-helium`) による段落/全体チャンク漢字変換＋履歴バックアップ
 5. **Phase 5**: Google Drive API v3 任意フォルダ 3-Way 双方向同期（Refresh Token 方式 + 競合ファイル保護）& 省電力チューニング

@@ -21,7 +21,10 @@ Waveshare **ESP32-S3-ePaper-3.97**（800×480 SSD1677 / 16MB Flash / 8MB Octal P
   - **日本語禁則処理**（行頭禁則・行末禁則）＋ 英文ワードラップ ＋ 見出し孤立防止ページネーション
   - `/sdcard/.meta/bookmarks.json` によるパーミル（0〜1000）読書位置保存（縦横回転・フォントサイズ変更しても同じ位置を復元）
   - キーボード未接続時は **本体 3 方向ロータリーボタン単体** で電子書籍リーダーとして完結
-- **Phase 4（予定）: オンデマンド Wi-Fi & Gemini API 漢字変換**
+- **Phase 4（完了）: オンデマンド Wi-Fi & Gemini API 漢字変換**
+  - SoftAP 設定ポータル（`ESPresso-Deck-Setup` / `http://192.168.4.1`）で Wi-Fi・Gemini API キー・モデル（デフォルト **`gemini-3.8-flash`**、`gemini-helium` 切替可）・Google OAuth `token.json`・Google Drive フォルダ設定を NVS に保存（ロータリー `UP` を押しながら起動、または `Ctrl+Shift+W`）
+  - 通常執筆・閲覧時は Wi-Fi RF を完全停止し、漢字変換時のみ Fast Connect でオンデマンド接続 → SNTP 時刻合わせ → 変換完了後に即切断
+  - カーソル段落変換 (`Ctrl+Shift+K`) および文書全体の段落・見出し境界チャンク変換 (`Ctrl+K`)、Markdown 記法保持プロンプト、変換前の `/sdcard/.history/*.bak` 自動バックアップ、変換直後の確定 (`Enter`) / ロールバック (`Esc` / `Ctrl+Z`) 確認 UI
 - **Phase 5（予定）: Google Drive 任意ディレクトリ双方向同期 (Refresh Token 方式)**
 
 ## 操作ショートカット（US 配列 & ロータリーボタン）
@@ -33,7 +36,9 @@ Waveshare **ESP32-S3-ePaper-3.97**（800×480 SSD1677 / 16MB Flash / 8MB Octal P
 | `LANG1` / `LANG2` | 直接切替 (`かな` / `EN`、ZMK 拡張 NKRO 対応) |
 | `Ctrl+S` / `Ctrl+N` / `Ctrl+O` (`Esc`) | 手動保存 / 新規ノート作成 / ノート一覧 |
 | `Ctrl+M` | Markdown / テキストリーダー表示へ切替 |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
+| `Ctrl+K` / `Ctrl+Shift+K` | Gemini 漢字変換メニュー（段落／全文） / カーソル段落の即変換 |
+| `Ctrl+Shift+W`（または起動時ロータリー `UP`） | SoftAP 設定ポータル起動 (`ESPresso-Deck-Setup`) |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo（変換直後の確認時はロールバック） |
 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | フォントサイズ切替 (16px / 20px / 24px + SRAM L1 更新) |
 | `Ctrl+R` / `Ctrl+L` | 画面回転 (横 800×480 ↔ 縦 480×800) / Full Refresh |
 | `Ctrl+B` / `Ctrl+Shift+B` | BLE スキャン開始 / ボンド全消去＆再スキャン |
@@ -71,7 +76,7 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 ### 3. ホスト側ユニットテスト
 
-フォントキャッシュ・ZMK NKRO パーサ・ローマ字エンジン・Gap Buffer・Markdown リーダーを PC 上で一括検証できます：
+フォントキャッシュ・ZMK NKRO パーサ・ローマ字エンジン・Gap Buffer・Markdown リーダー・Gemini 漢字変換チャンク/JSON ロジックを PC 上で一括検証できます（Phase 4 テストは `libcjson-dev` が必要です）：
 
 ```bash
 mkdir -p tests/host/build
@@ -92,6 +97,12 @@ gcc -O2 -Wall -Wextra -Werror -DEPDF_HOST_TEST -DDECK_HOST_TEST -DMD4C_USE_UTF8 
     main/epd_jp_font.c main/epd_gfx.c \
     -o tests/host/build/test_phase3
 ./tests/host/build/test_phase3 main/jp_fonts.bin
+
+gcc -O2 -Wall -Wextra -Werror -DEPDF_HOST_TEST -DDECK_HOST_TEST -Imain -I/usr/include/cjson \
+    tests/host/test_phase4.c main/gemini_kanji.c main/editor_ui.c main/ble_hid_kbd.c \
+    main/jp_input.c main/doc_buffer.c main/epd_jp_font.c main/epd_gfx.c \
+    -lcjson -lm -o tests/host/build/test_phase4
+./tests/host/build/test_phase4 main/jp_fonts.bin
 ```
 
 ## セキュリティ / 公開前提の運用ルール

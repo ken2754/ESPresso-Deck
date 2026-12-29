@@ -26,14 +26,18 @@
 #include "epd_3in97.h"
 #include "epd_gfx.h"
 #include "epd_jp_font.h"
+#include "gemini_kanji.h"
+#include "google_auth.h"
+#include "google_client.h"
 #include "input_driver.h"
 #include "reader_engine.h"
 #include "rtc_pcf85063.h"
 #include "sd_storage.h"
+#include "wifi_manager.h"
+#include "wifi_portal.h"
 
 static const char *TAG = "DECK_MAIN";
 
-#define IDLE_SLEEP_TIMEOUT_MS   (15 * 60 * 1000)
 #define AUTO_SAVE_DELAY_US      (5 * 1000 * 1000LL)
 #define FILE_LIST_MAX_ITEMS     32
 
@@ -42,6 +46,12 @@ typedef enum {
     APP_VIEW_READER,
     APP_VIEW_FILE_LIST,
 } app_view_t;
+
+typedef enum {
+    OVERLAY_NONE = 0,
+    OVERLAY_GEMINI_MENU,
+    OVERLAY_GEMINI_CONFIRM,
+} app_overlay_t;
 
 static i2c_master_bus_handle_t s_i2c_bus = NULL;
 static SemaphoreHandle_t s_i2c_mutex = NULL;
@@ -61,14 +71,21 @@ static volatile bool s_epd_task_stop = false;
 static editor_state_t s_editor;
 static reader_doc_t s_reader;
 static size_t s_reader_page = 0;
-static int s_reader_font_idx = 1; /* 20px default for reader */
+static int s_reader_font_idx = 1;
 static bool s_reader_raw_mode = false;
 
 static app_view_t s_view = APP_VIEW_EDITOR;
+static app_overlay_t s_overlay = OVERLAY_NONE;
 static sd_file_entry_t s_files[FILE_LIST_MAX_ITEMS];
 static size_t s_file_count = 0;
-static int s_file_cursor = 0; /* 0 = [+ New Note], 1..s_file_count = files */
+static int s_file_cursor = 0;
 
+/* In-memory rollback snapshot for Gemini Kanji conversion */
+static char *s_kanji_rollback_buf = NULL;
+static size_t s_kanji_rollback_len = 0;
+static size_t s_kanji_rollback_cursor = 0;
+
+static int s_sleep_timeout_min = 15;
 static int64_t s_last_activity_us = 0;
 static int64_t s_last_edit_us = 0;
 
@@ -83,6 +100,17 @@ static bool filename_is_markdown(const char *name)
     if (!name) return false;
     size_t len = strlen(name);
     return (len > 3 && strcasecmp(name + len - 3, ".md") == 0);
+}
+
+static void clear_kanji_rollback(void)
+{
+    free(s_kanji_rollback_buf);
+    s_kanji_rollback_buf = NULL;
+    s_kanji_rollback_len = 0;
+    s_kanji_rollback_cursor = 0;
+    if (s_overlay == OVERLAY_GEMINI_CONFIRM) {
+        s_overlay = OVERLAY_NONE;
+    }
 }
 
 static esp_err_t init_i2c_bus(void)
@@ -181,6 +209,30 @@ static bool save_current_document(bool show_toast)
     return false;
 }
 
+static void save_history_backup(const char *orig_text, size_t orig_len)
+{
+    if (!sd_storage_is_mounted() || !orig_text) return;
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+
+    char path[320];
+    if (now >= 1700000000) {
+        snprintf(path, sizeof(path), "%s/%s.%04d%02d%02d_%02d%02d%02d.bak",
+                 SD_HISTORY_DIR, s_editor.filename,
+                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                 tm.tm_hour, tm.tm_min, tm.tm_sec);
+    } else {
+        snprintf(path, sizeof(path), "%s/%s.%llu.bak",
+                 SD_HISTORY_DIR, s_editor.filename,
+                 (unsigned long long)(esp_timer_get_time() / 1000000ULL));
+    }
+
+    if (sd_storage_write_file_atomic(path, orig_text, orig_len) == ESP_OK) {
+        ESP_LOGI(TAG, "Backup written to %s", path);
+    }
+}
+
 static void save_reader_bookmark(void)
 {
     if (s_editor.filename[0] == '\0') return;
@@ -204,9 +256,8 @@ static void relayout_reader(int restore_permille)
 
 static void enter_reader_view(bool load_saved_bookmark)
 {
-    if (doc_buf_is_dirty(&s_editor.doc)) {
-        save_current_document(false);
-    }
+    clear_kanji_rollback();
+    if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
 
     int target_permille = 0;
     if (load_saved_bookmark) {
@@ -227,12 +278,13 @@ static void enter_reader_view(bool load_saved_bookmark)
 static void leave_reader_to_editor(void)
 {
     save_reader_bookmark();
-    editor_set_font_size(&s_editor, s_editor.font_size_idx); /* Restore editor SRAM L1 font */
+    editor_set_font_size(&s_editor, s_editor.font_size_idx);
     s_view = APP_VIEW_EDITOR;
 }
 
 static void create_new_note(void)
 {
+    clear_kanji_rollback();
     if (s_view == APP_VIEW_READER) save_reader_bookmark();
     if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
 
@@ -261,6 +313,7 @@ static void create_new_note(void)
 static void open_note_entry(const sd_file_entry_t *ent, bool open_in_reader)
 {
     if (!ent || ent->is_dir) return;
+    clear_kanji_rollback();
     if (s_view == APP_VIEW_READER) save_reader_bookmark();
     if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
 
@@ -295,6 +348,29 @@ static void refresh_file_list(void)
     }
 }
 
+static void render_overlay_banner(const char *line1, const char *line2)
+{
+    const epd_font_t *f20b = epd_jp_font_get("jp_20_bold");
+    const epd_font_t *f16  = epd_jp_font_get("jp_16_reg");
+    if (!f20b || !f16) return;
+
+    int w = epd_gfx_width();
+    int h = epd_gfx_height();
+    int box_w = w - 48;
+    int box_h = 68;
+    int bx = 24;
+    int by = h - 28 - box_h - 10;
+
+    epd_gfx_fill_rounded_rect(s_draw_fb, bx, by, box_w, box_h, 6, EPD_GFX_WHITE);
+    epd_gfx_rounded_rect(s_draw_fb, bx, by, box_w, box_h, 6, EPD_GFX_BLACK);
+    epd_gfx_rounded_rect(s_draw_fb, bx + 1, by + 1, box_w - 2, box_h - 2, 5, EPD_GFX_BLACK);
+
+    epd_gfx_draw_text_truncated(s_draw_fb, bx + 14, by + 10, box_w - 28, line1, f20b, EPD_GFX_BLACK);
+    if (line2) {
+        epd_gfx_draw_text_truncated(s_draw_fb, bx + 14, by + 38, box_w - 28, line2, f16, EPD_GFX_BLACK);
+    }
+}
+
 static void render_file_list_view(void)
 {
     epd_gfx_clear(s_draw_fb, EPD_GFX_WHITE);
@@ -320,9 +396,7 @@ static void render_file_list_view(void)
 
         int total_items = (int)s_file_count + 1;
         int start = 0;
-        if (s_file_cursor >= max_rows) {
-            start = s_file_cursor - max_rows + 1;
-        }
+        if (s_file_cursor >= max_rows) start = s_file_cursor - max_rows + 1;
 
         for (int i = start; i < total_items && i < start + max_rows; i++) {
             bool selected = (i == s_file_cursor);
@@ -335,11 +409,8 @@ static void render_file_list_view(void)
                 snprintf(label, sizeof(label), "[+] 新規ノート作成");
             } else {
                 const sd_file_entry_t *e = &s_files[i - 1];
-                if (e->is_dir) {
-                    snprintf(label, sizeof(label), "[DIR] %s", e->name);
-                } else {
-                    snprintf(label, sizeof(label), "%s  (%u B)", e->name, (unsigned)e->size);
-                }
+                if (e->is_dir) snprintf(label, sizeof(label), "[DIR] %s", e->name);
+                else snprintf(label, sizeof(label), "%s  (%u B)", e->name, (unsigned)e->size);
             }
 
             epd_gfx_draw_text_truncated(s_draw_fb, 24, y + 4, w - 48, label, f20,
@@ -380,18 +451,173 @@ static void render_ui(bool force_full)
                                s_editor.filename, ble, bat, chg);
     } else {
         editor_render(&s_editor, s_draw_fb, esp_timer_get_time(), ble, bat, chg);
+        if (s_overlay == OVERLAY_GEMINI_MENU) {
+            char mdl[64] = {0};
+            get_gemini_model(mdl, sizeof(mdl));
+            char hdr[96];
+            snprintf(hdr, sizeof(hdr), "Gemini 漢字変換 (%s)", mdl);
+            render_overlay_banner(hdr, "[1] 現在段落のみ変換   [2] ファイル全体を一括変換   [Esc] キャンセル");
+        } else if (s_overlay == OVERLAY_GEMINI_CONFIRM) {
+            render_overlay_banner("Gemini 漢字変換が完了しました",
+                                  "[Enter] 確定して保存   [Esc] 変換前に戻す (.history にも退避済)");
+        }
     }
     submit_frame(force_full);
+}
+
+/* ---------- Gemini Kanji Conversion (On-Demand Wi-Fi) ---------- */
+
+static void gemini_progress_cb(int cur, int total, void *ctx)
+{
+    (void)ctx;
+    char msg[64];
+    snprintf(msg, sizeof(msg), "Gemini 漢字変換中 (%d/%d)...", cur, total);
+    editor_set_toast(&s_editor, msg, esp_timer_get_time(), 60000000LL);
+    render_ui(false);
+}
+
+static void run_gemini_conversion(bool whole_document)
+{
+    s_overlay = OVERLAY_NONE;
+    clear_kanji_rollback();
+
+    size_t orig_len = 0;
+    char *orig_all = doc_buf_extract_all(&s_editor.doc, &orig_len);
+    if (!orig_all || orig_len == 0) {
+        free(orig_all);
+        editor_set_toast(&s_editor, "変換対象のテキストがありません", esp_timer_get_time(), 2500000LL);
+        render_ui(false);
+        return;
+    }
+
+    size_t orig_cursor = doc_buf_cursor(&s_editor.doc);
+    size_t target_start = 0, target_end = orig_len;
+    if (!whole_document) {
+        gemini_kanji_find_paragraph_bounds(orig_all, orig_len, orig_cursor, &target_start, &target_end);
+        if (target_end <= target_start) {
+            free(orig_all);
+            editor_set_toast(&s_editor, "現在の段落は空です", esp_timer_get_time(), 2500000LL);
+            render_ui(false);
+            return;
+        }
+    }
+
+    /* 1. Save safety backup to SD card before modifying anything */
+    save_history_backup(orig_all, orig_len);
+
+    /* 2. On-demand Wi-Fi connection */
+    editor_set_toast(&s_editor, "Wi-Fi 接続中...", esp_timer_get_time(), 30000000LL);
+    render_ui(false);
+
+    esp_err_t werr = wifi_manager_connect(10000);
+    if (werr != ESP_OK) {
+        free(orig_all);
+        editor_set_toast(&s_editor, "Wi-Fi 接続失敗 (設定ポータルを確認)", esp_timer_get_time(), 3500000LL);
+        render_ui(false);
+        return;
+    }
+
+    /* Opportunistic SNTP time sync for accurate RTC timestamps */
+    sntp_sync_init();
+
+    /* Preceding context for single-paragraph conversion */
+    const char *ctx_ptr = NULL;
+    size_t ctx_len = 0;
+    if (!whole_document && target_start > 0) {
+        size_t cs = (target_start > GEMINI_KANJI_CONTEXT_BYTES) ? (target_start - GEMINI_KANJI_CONTEXT_BYTES) : 0;
+        while (cs < target_start && (((uint8_t)orig_all[cs] & 0xC0U) == 0x80U)) cs++;
+        ctx_ptr = orig_all + cs;
+        ctx_len = target_start - cs;
+    }
+
+    char *converted = NULL;
+    size_t conv_len = 0;
+    char err_msg[64] = {0};
+
+    esp_err_t cerr = gemini_kanji_convert_text(orig_all + target_start,
+                                               target_end - target_start,
+                                               ctx_ptr, ctx_len,
+                                               gemini_progress_cb, NULL,
+                                               &converted, &conv_len,
+                                               err_msg, sizeof(err_msg));
+
+    /* 3. Immediately stop Wi-Fi RF for power saving & clean BLE coexistence */
+    google_http_close_client();
+    wifi_manager_disconnect();
+
+    if (cerr != ESP_OK || !converted) {
+        free(converted);
+        free(orig_all);
+        editor_set_toast(&s_editor, err_msg[0] ? err_msg : "Gemini 変換失敗", esp_timer_get_time(), 4000000LL);
+        render_ui(false);
+        return;
+    }
+
+    /* 4. Splice converted range into new document text */
+    size_t new_len = target_start + conv_len + (orig_len - target_end);
+    char *new_doc = (char *)google_psram_malloc(new_len + 1);
+    if (!new_doc) {
+        free(converted);
+        free(orig_all);
+        editor_set_toast(&s_editor, "メモリ不足", esp_timer_get_time(), 3000000LL);
+        render_ui(false);
+        return;
+    }
+
+    if (target_start > 0) memcpy(new_doc, orig_all, target_start);
+    if (conv_len > 0) memcpy(new_doc + target_start, converted, conv_len);
+    if (orig_len > target_end) memcpy(new_doc + target_start + conv_len, orig_all + target_end, orig_len - target_end);
+    new_doc[new_len] = '\0';
+    free(converted);
+
+    /* Keep original document in PSRAM for instant Esc rollback */
+    s_kanji_rollback_buf = orig_all;
+    s_kanji_rollback_len = orig_len;
+    s_kanji_rollback_cursor = orig_cursor;
+
+    doc_buf_load(&s_editor.doc, new_doc, new_len);
+    doc_buf_move_to(&s_editor.doc, target_start + conv_len);
+    s_editor.doc.dirty = true;
+    free(new_doc);
+
+    s_overlay = OVERLAY_GEMINI_CONFIRM;
+    editor_set_toast(&s_editor, "", 0, 0);
+    render_ui(true);
+}
+
+static void launch_setup_portal(void)
+{
+    if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
+    ble_hid_kbd_disconnect();
+
+    epd_gfx_clear(s_draw_fb, EPD_GFX_WHITE);
+    const epd_font_t *f24b = epd_jp_font_get("jp_24_bold");
+    const epd_font_t *f20  = epd_jp_font_get("jp_20_reg");
+    if (f24b) epd_gfx_draw_text(s_draw_fb, 20, 24, "ESPresso-Deck 設定ポータル", f24b, EPD_GFX_BLACK);
+    if (f20) {
+        epd_gfx_draw_text_wrapped(
+            s_draw_fb, 20, 72, epd_gfx_width() - 40, epd_gfx_height() - 40,
+            f20->line_height + 6, 0,
+            "スマホ・PCから以下のWi-Fiへ接続し、ブラウザで設定画面を開いてください。\n\n"
+            "SSID : ESPresso-Deck-Setup\n"
+            "URL  : http://192.168.4.1\n\n"
+            "Wi-Fi / Gemini APIキー / モデル (gemini-3.8-flash等) /\n"
+            "Google Drive Folder ID / token.json を設定して保存すると再起動します。\n"
+            "(5分でタイムアウトします)",
+            f20, EPD_GFX_BLACK, false);
+    }
+    epd_3in97_display_frame(s_draw_fb, false);
+
+    wifi_portal_start(300);
+    esp_restart();
 }
 
 static void enter_deep_sleep(void)
 {
     ESP_LOGI(TAG, "Entering Deep Sleep...");
-    if (s_view == APP_VIEW_READER) {
-        save_reader_bookmark();
-    } else if (doc_buf_is_dirty(&s_editor.doc)) {
-        save_current_document(false);
-    }
+    clear_kanji_rollback();
+    if (s_view == APP_VIEW_READER) save_reader_bookmark();
+    else if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
 
     s_epd_task_stop = true;
     if (s_epd_task_handle) {
@@ -412,6 +638,8 @@ static void enter_deep_sleep(void)
     vTaskDelay(pdMS_TO_TICKS(300));
 
     input_driver_suspend();
+    google_http_close_client();
+    wifi_manager_deinit();
     ble_hid_kbd_power_down();
     board_audio_pa_force_off(true);
     epd_3in97_power_down();
@@ -437,7 +665,6 @@ static void handle_file_list_select(bool force_reader)
     if (s_file_cursor == 0) {
         create_new_note();
     } else if (s_file_cursor - 1 < (int)s_file_count) {
-        /* Standalone handheld (no BLE keyboard) defaults to Reader mode */
         bool open_reader = force_reader || (!ble_hid_kbd_is_connected());
         open_note_entry(&s_files[s_file_cursor - 1], open_reader);
     }
@@ -489,30 +716,17 @@ static void handle_reader_kbd(const kbd_event_t *evt, bool *out_need_render, boo
     }
 
     switch (evt->key) {
-        case KBD_KEY_RIGHT:
-        case KBD_KEY_DOWN:
-        case KBD_KEY_PAGE_DOWN:
-            if (s_reader_page + 1 < pages) {
-                s_reader_page++;
-                *out_need_render = true;
-            }
+        case KBD_KEY_RIGHT: case KBD_KEY_DOWN: case KBD_KEY_PAGE_DOWN:
+            if (s_reader_page + 1 < pages) { s_reader_page++; *out_need_render = true; }
             break;
-        case KBD_KEY_LEFT:
-        case KBD_KEY_UP:
-        case KBD_KEY_PAGE_UP:
-        case KBD_KEY_BACKSPACE:
-            if (s_reader_page > 0) {
-                s_reader_page--;
-                *out_need_render = true;
-            }
+        case KBD_KEY_LEFT: case KBD_KEY_UP: case KBD_KEY_PAGE_UP: case KBD_KEY_BACKSPACE:
+            if (s_reader_page > 0) { s_reader_page--; *out_need_render = true; }
             break;
         case KBD_KEY_HOME:
-            s_reader_page = 0;
-            *out_need_render = true;
+            s_reader_page = 0; *out_need_render = true;
             break;
         case KBD_KEY_END:
-            s_reader_page = (pages > 0) ? (pages - 1) : 0;
-            *out_need_render = true;
+            s_reader_page = (pages > 0) ? (pages - 1) : 0; *out_need_render = true;
             break;
         case KBD_KEY_ESC:
             save_reader_bookmark();
@@ -566,6 +780,49 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
         return;
     }
 
+    /* Handle active Gemini modal overlays first */
+    if (s_overlay == OVERLAY_GEMINI_MENU) {
+        if (evt->key == KBD_KEY_ESC) {
+            s_overlay = OVERLAY_NONE;
+            *out_need_render = true;
+            return;
+        }
+        if (evt->key == KBD_KEY_CHAR && evt->ascii == '1') {
+            run_gemini_conversion(false);
+            return;
+        }
+        if (evt->key == KBD_KEY_CHAR && evt->ascii == '2') {
+            run_gemini_conversion(true);
+            return;
+        }
+        return;
+    }
+
+    if (s_overlay == OVERLAY_GEMINI_CONFIRM) {
+        bool is_ctrl_z = ((evt->modifiers & KBD_MOD_CTRL) != 0 && evt->key == KBD_KEY_CHAR &&
+                          (evt->ascii == 'z' || evt->ascii == 'Z'));
+        if (evt->key == KBD_KEY_ESC || is_ctrl_z) {
+            if (s_kanji_rollback_buf) {
+                doc_buf_load(&s_editor.doc, s_kanji_rollback_buf, s_kanji_rollback_len);
+                doc_buf_move_to(&s_editor.doc, s_kanji_rollback_cursor);
+                s_editor.doc.dirty = true;
+            }
+            clear_kanji_rollback();
+            editor_set_toast(&s_editor, "変換を取り消しました", esp_timer_get_time(), 2200000LL);
+            *out_need_render = true;
+            *out_force_full = true;
+            return;
+        }
+        if (evt->key == KBD_KEY_ENTER) {
+            clear_kanji_rollback();
+            save_current_document(true);
+            *out_need_render = true;
+            return;
+        }
+        /* Any other key implicitly confirms conversion and continues normal editing */
+        clear_kanji_rollback();
+    }
+
     if (s_view == APP_VIEW_FILE_LIST) {
         int total = (int)s_file_count + 1;
         if (evt->key == KBD_KEY_UP || (evt->key == KBD_KEY_CHAR && evt->ascii == 'k')) {
@@ -617,6 +874,16 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
             *out_need_render = true;
             *out_force_full = true;
             return;
+        case EDITOR_ACTION_GEMINI_MENU:
+            s_overlay = OVERLAY_GEMINI_MENU;
+            *out_need_render = true;
+            return;
+        case EDITOR_ACTION_GEMINI_PARAGRAPH:
+            run_gemini_conversion(false);
+            return;
+        case EDITOR_ACTION_WIFI_PORTAL:
+            launch_setup_portal();
+            return;
         case EDITOR_ACTION_TOGGLE_ROTATION: {
             epd_rotation_t cur = epd_gfx_get_rotation();
             epd_gfx_set_rotation(cur == EPD_ROT_LANDSCAPE_90 ? EPD_ROT_PORTRAIT_0 : EPD_ROT_LANDSCAPE_90);
@@ -657,10 +924,7 @@ static void handle_button_event(const input_event_t *evt)
                 s_file_cursor = (s_file_cursor + total - 1) % total;
                 render_ui(false);
             } else if (s_view == APP_VIEW_READER) {
-                if (s_reader_page > 0) {
-                    s_reader_page--;
-                    render_ui(false);
-                }
+                if (s_reader_page > 0) { s_reader_page--; render_ui(false); }
             } else {
                 for (int i = 0; i < 4; i++) doc_buf_move_up(&s_editor.doc);
                 render_ui(false);
@@ -673,10 +937,7 @@ static void handle_button_event(const input_event_t *evt)
                 s_file_cursor = (s_file_cursor + 1) % total;
                 render_ui(false);
             } else if (s_view == APP_VIEW_READER) {
-                if (s_reader_page + 1 < reader_doc_page_count(&s_reader)) {
-                    s_reader_page++;
-                    render_ui(false);
-                }
+                if (s_reader_page + 1 < reader_doc_page_count(&s_reader)) { s_reader_page++; render_ui(false); }
             } else {
                 for (int i = 0; i < 4; i++) doc_buf_move_down(&s_editor.doc);
                 render_ui(false);
@@ -754,7 +1015,7 @@ static void handle_button_event(const input_event_t *evt)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "=== ESPresso-Deck Phase 3 Boot ===");
+    ESP_LOGI(TAG, "=== ESPresso-Deck Phase 4 Boot ===");
 
     gpio_deep_sleep_hold_dis();
     rtc_gpio_hold_dis(GPIO_ROTARY_UP);
@@ -773,6 +1034,13 @@ void app_main(void)
     }
     ESP_ERROR_CHECK(ret);
 
+    /* Apply saved timezone & sleep timeout from NVS */
+    char tz[48] = {0};
+    get_timezone(tz, sizeof(tz));
+    setenv("TZ", tz[0] ? tz : "JST-9", 1);
+    tzset();
+    get_sleep_timeout_min(&s_sleep_timeout_min);
+
     ESP_ERROR_CHECK(init_i2c_bus());
     rtc_pcf85063_init(s_i2c_bus, s_i2c_mutex);
     rtc_sync_system_time();
@@ -790,10 +1058,19 @@ void app_main(void)
     s_tx_fb = alloc_psram_fb();
     s_fb_mutex = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK((s_draw_fb && s_shared_fb && s_tx_fb && s_fb_mutex) ? ESP_OK : ESP_ERR_NO_MEM);
+    epd_gfx_set_rotation(EPD_ROT_LANDSCAPE_90);
+
+    /* Hold Rotary UP on boot -> launch SoftAP Setup Portal (ESPresso convention) */
+    if (gpio_get_level(GPIO_ROTARY_UP) == 0) {
+        ESP_LOGI(TAG, "Rotary UP held at boot -> launching SoftAP Setup Portal");
+        launch_setup_portal();
+    }
+
+    google_auth_init();
+    wifi_manager_load_credentials_from_nvs();
 
     ESP_ERROR_CHECK(editor_init(&s_editor) ? ESP_OK : ESP_ERR_NO_MEM);
     reader_doc_init(&s_reader);
-    epd_gfx_set_rotation(EPD_ROT_LANDSCAPE_90);
 
     refresh_file_list();
     bool opened = false;
@@ -846,6 +1123,7 @@ void app_main(void)
         int64_t now = esp_timer_get_time();
 
         if (s_view == APP_VIEW_EDITOR &&
+            s_overlay == OVERLAY_NONE &&
             doc_buf_is_dirty(&s_editor.doc) &&
             s_last_edit_us > 0 &&
             (now - s_last_edit_us) >= AUTO_SAVE_DELAY_US) {
@@ -854,7 +1132,8 @@ void app_main(void)
             }
         }
 
-        if ((now - s_last_activity_us) / 1000LL >= IDLE_SLEEP_TIMEOUT_MS) {
+        if (s_sleep_timeout_min > 0 &&
+            (now - s_last_activity_us) / 1000LL >= (int64_t)s_sleep_timeout_min * 60000LL) {
             enter_deep_sleep();
         }
     }

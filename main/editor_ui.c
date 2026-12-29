@@ -148,6 +148,15 @@ editor_action_t editor_handle_key(editor_state_t *ed,
             case 'm':
                 flush_preedit_to_doc(ed, false);
                 return EDITOR_ACTION_TOGGLE_READER;
+            case 'k':
+                flush_preedit_to_doc(ed, false);
+                return shift ? EDITOR_ACTION_GEMINI_PARAGRAPH : EDITOR_ACTION_GEMINI_MENU;
+            case 'w':
+                if (shift) {
+                    flush_preedit_to_doc(ed, false);
+                    return EDITOR_ACTION_WIFI_PORTAL;
+                }
+                return EDITOR_ACTION_NONE;
             case 'r':
                 return EDITOR_ACTION_TOGGLE_ROTATION;
             case 'l':
