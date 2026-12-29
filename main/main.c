@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -7,7 +8,6 @@
 #include "driver/rtc_io.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "esp_psram.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -17,7 +17,10 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 
+#include "ble_hid_kbd.h"
 #include "board_pins.h"
+#include "doc_buffer.h"
+#include "editor_ui.h"
 #include "epd_3in97.h"
 #include "epd_gfx.h"
 #include "epd_jp_font.h"
@@ -27,21 +30,44 @@
 
 static const char *TAG = "DECK_MAIN";
 
-#define IDLE_SLEEP_TIMEOUT_MS (15 * 60 * 1000)
+#define IDLE_SLEEP_TIMEOUT_MS   (15 * 60 * 1000)
+#define AUTO_SAVE_DELAY_US      (5 * 1000 * 1000LL)
+#define FILE_LIST_MAX_ITEMS     32
 
 typedef enum {
-    DEMO_PAGE_TYPOGRAPHY = 0,
-    DEMO_PAGE_FONT_CACHE,
-    DEMO_PAGE_SD_FILES,
-    DEMO_PAGE_COUNT,
-} demo_page_t;
+    APP_VIEW_EDITOR = 0,
+    APP_VIEW_FILE_LIST,
+} app_view_t;
 
 static i2c_master_bus_handle_t s_i2c_bus = NULL;
 static SemaphoreHandle_t s_i2c_mutex = NULL;
 static QueueHandle_t s_input_queue = NULL;
-static uint8_t *s_fb = NULL;
-static demo_page_t s_page = DEMO_PAGE_TYPOGRAPHY;
+static QueueHandle_t s_kbd_queue = NULL;
+
+/* Decoupled triple-buffer async EPD rendering so keystrokes never drop */
+static uint8_t *s_draw_fb = NULL;
+static uint8_t *s_shared_fb = NULL;
+static uint8_t *s_tx_fb = NULL;
+static SemaphoreHandle_t s_fb_mutex = NULL;
+static TaskHandle_t s_epd_task_handle = NULL;
+static volatile bool s_frame_pending = false;
+static volatile bool s_frame_force_full = false;
+static volatile bool s_epd_task_stop = false;
+
+static editor_state_t s_editor;
+static app_view_t s_view = APP_VIEW_EDITOR;
+static sd_file_entry_t s_files[FILE_LIST_MAX_ITEMS];
+static size_t s_file_count = 0;
+static int s_file_cursor = 0; /* 0 = [+ New Note], 1..s_file_count = files */
+
 static int64_t s_last_activity_us = 0;
+static int64_t s_last_edit_us = 0;
+
+static uint8_t *alloc_psram_fb(void)
+{
+    uint8_t *p = (uint8_t *)heap_caps_malloc(EPD_3IN97_FRAME_BUFFER_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p ? p : (uint8_t *)malloc(EPD_3IN97_FRAME_BUFFER_SIZE);
+}
 
 static esp_err_t init_i2c_bus(void)
 {
@@ -59,226 +85,256 @@ static esp_err_t init_i2c_bus(void)
     return i2c_new_master_bus(&cfg, &s_i2c_bus);
 }
 
-static void draw_status_bar(const char *badge)
+static void epd_render_task(void *arg)
 {
-    const epd_font_t *f16 = epd_jp_font_get("jp_16_reg");
-    if (!f16) return;
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+        if (s_epd_task_stop) break;
+        if (!s_frame_pending) continue;
 
+        bool force_full = false;
+        if (xSemaphoreTake(s_fb_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+            memcpy(s_tx_fb, s_shared_fb, EPD_3IN97_FRAME_BUFFER_SIZE);
+            force_full = s_frame_force_full;
+            s_frame_pending = false;
+            s_frame_force_full = false;
+            xSemaphoreGive(s_fb_mutex);
+        } else {
+            continue;
+        }
+
+        epd_3in97_display_frame(s_tx_fb, !force_full);
+    }
+    vTaskDelete(NULL);
+}
+
+static void submit_frame(bool force_full)
+{
+    if (xSemaphoreTake(s_fb_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
+        memcpy(s_shared_fb, s_draw_fb, EPD_3IN97_FRAME_BUFFER_SIZE);
+        s_frame_pending = true;
+        if (force_full) s_frame_force_full = true;
+        xSemaphoreGive(s_fb_mutex);
+        if (s_epd_task_handle) {
+            xTaskNotifyGive(s_epd_task_handle);
+        }
+    }
+}
+
+static void format_ble_status(char *out, size_t cap)
+{
+    if (ble_hid_kbd_is_connected()) {
+        int kb = ble_hid_kbd_battery_level();
+        if (kb >= 0) snprintf(out, cap, "BLE:%s(%d%%)", ble_hid_kbd_peer_name(), kb);
+        else snprintf(out, cap, "BLE:%s", ble_hid_kbd_peer_name());
+    } else if (ble_hid_kbd_is_scanning()) {
+        snprintf(out, cap, "BLE:SCAN");
+    } else {
+        snprintf(out, cap, "BLE:--");
+    }
+}
+
+static bool save_current_document(bool show_toast)
+{
+    if (!sd_storage_is_mounted()) {
+        if (show_toast) {
+            editor_set_toast(&s_editor, "SD未マウント: 保存失敗", esp_timer_get_time(), 2500000LL);
+        }
+        return false;
+    }
+
+    size_t len = 0;
+    char *all = doc_buf_extract_all(&s_editor.doc, &len);
+    if (!all) return false;
+
+    esp_err_t err = sd_storage_write_file_atomic(s_editor.full_path, all, len);
+    free(all);
+
+    if (err == ESP_OK) {
+        doc_buf_mark_clean(&s_editor.doc);
+        ESP_LOGI(TAG, "Saved %s (%u bytes)", s_editor.full_path, (unsigned)len);
+        if (show_toast) {
+            editor_set_toast(&s_editor, "保存しました", esp_timer_get_time(), 1800000LL);
+        }
+        return true;
+    }
+    if (show_toast) {
+        editor_set_toast(&s_editor, "保存エラー", esp_timer_get_time(), 2500000LL);
+    }
+    return false;
+}
+
+static void create_new_note(void)
+{
+    if (doc_buf_is_dirty(&s_editor.doc)) {
+        save_current_document(false);
+    }
+
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+
+    char fname[64];
+    if (now >= 1700000000) {
+        snprintf(fname, sizeof(fname), "note_%04d%02d%02d_%02d%02d%02d.md",
+                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                 tm.tm_hour, tm.tm_min, tm.tm_sec);
+    } else {
+        snprintf(fname, sizeof(fname), "note_%llu.md", (unsigned long long)(esp_timer_get_time() / 1000000ULL));
+    }
+
+    char full[256];
+    snprintf(full, sizeof(full), "%s/%s", SD_NOTES_DIR, fname);
+
+    doc_buf_clear(&s_editor.doc);
+    editor_set_file(&s_editor, fname, full);
+    editor_set_toast(&s_editor, "新規ノート作成", esp_timer_get_time(), 2000000LL);
+    s_view = APP_VIEW_EDITOR;
+}
+
+static void open_note_entry(const sd_file_entry_t *ent)
+{
+    if (!ent || ent->is_dir) return;
+    if (doc_buf_is_dirty(&s_editor.doc)) {
+        save_current_document(false);
+    }
+
+    char full[256];
+    snprintf(full, sizeof(full), "%s/%s", SD_NOTES_DIR, ent->name);
+
+    char *buf = NULL;
+    size_t len = 0;
+    esp_err_t err = sd_storage_read_file(full, &buf, &len, DOC_BUF_MAX_CAPACITY - 4096);
+    if (err == ESP_OK && buf) {
+        doc_buf_load(&s_editor.doc, buf, len);
+        free(buf);
+        editor_set_file(&s_editor, ent->name, full);
+        s_view = APP_VIEW_EDITOR;
+    } else {
+        editor_set_toast(&s_editor, "ファイル読込失敗", esp_timer_get_time(), 2500000LL);
+    }
+}
+
+static void refresh_file_list(void)
+{
+    s_file_count = 0;
+    if (sd_storage_is_mounted()) {
+        sd_storage_list_notes(SD_NOTES_DIR, s_files, FILE_LIST_MAX_ITEMS, &s_file_count);
+    }
+    if (s_file_cursor > (int)s_file_count) {
+        s_file_cursor = (int)s_file_count;
+    }
+}
+
+static void render_file_list_view(void)
+{
+    epd_gfx_clear(s_draw_fb, EPD_GFX_WHITE);
+
+    const epd_font_t *f24b = epd_jp_font_get("jp_24_bold");
+    const epd_font_t *f20  = epd_jp_font_get("jp_20_reg");
+    const epd_font_t *f16  = epd_jp_font_get("jp_16_reg");
     int w = epd_gfx_width();
     int h = epd_gfx_height();
-    int bar_h = 28;
-    int bar_y = h - bar_h;
-
-    epd_gfx_fill_rect(s_fb, 0, bar_y, w, bar_h, EPD_GFX_WHITE);
-    epd_gfx_hline(s_fb, 0, bar_y, w, EPD_GFX_BLACK);
-
-    if (badge && badge[0] != '\0') {
-        epd_gfx_draw_text(s_fb, 12, bar_y + 5, badge, f16, EPD_GFX_BLACK);
-    } else {
-        const char *rot_str = (epd_gfx_get_rotation() == EPD_ROT_PORTRAIT_0 ||
-                               epd_gfx_get_rotation() == EPD_ROT_PORTRAIT_180)
-                                  ? "PORTRAIT" : "LANDSCAPE";
-        char left[64];
-        snprintf(left, sizeof(left), "Phase1 [%d/%d] %s | SD:%s",
-                 (int)s_page + 1, (int)DEMO_PAGE_COUNT, rot_str,
-                 sd_storage_is_mounted() ? "OK" : "NONE");
-        epd_gfx_draw_text(s_fb, 12, bar_y + 5, left, f16, EPD_GFX_BLACK);
-    }
-
-    int pct = pmic_get_battery_percentage();
-    bool chg = pmic_is_charging();
-    char bat[32];
-    if (pct >= 0) {
-        snprintf(bat, sizeof(bat), "BAT:%d%%", pct);
-    } else {
-        snprintf(bat, sizeof(bat), "BAT:--");
-    }
-    int bw = epd_gfx_measure_text(f16, bat) + 12;
-    int bx = w - bw - 10;
-    if (chg) {
-        epd_gfx_fill_rounded_rect(s_fb, bx, bar_y + 3, bw, bar_h - 6, 4, EPD_GFX_BLACK);
-        epd_gfx_draw_text(s_fb, bx + 6, bar_y + 5, bat, f16, EPD_GFX_WHITE);
-    } else {
-        epd_gfx_draw_text(s_fb, bx + 6, bar_y + 5, bat, f16, EPD_GFX_BLACK);
-    }
-}
-
-static void render_page_typography(void)
-{
-    const epd_font_t *f32b = epd_jp_font_get("jp_32_bold");
-    const epd_font_t *f24b = epd_jp_font_get("jp_24_bold");
-    const epd_font_t *f24  = epd_jp_font_get("jp_24_reg");
-    const epd_font_t *f20  = epd_jp_font_get("jp_20_reg");
-    const epd_font_t *f16m = epd_jp_font_get("jp_16_mono");
-    const epd_font_t *f16  = epd_jp_font_get("jp_16_reg");
-
-    int w = epd_gfx_width();
-    int y = 16;
-
-    if (f32b) {
-        epd_gfx_draw_text(s_fb, 20, y, "ESPresso-Deck 見出し H1", f32b, EPD_GFX_BLACK);
-        y += f32b->line_height + 4;
-        epd_gfx_hline(s_fb, 20, y, w - 40, EPD_GFX_BLACK);
-        y += 10;
-    }
-    if (f24b) {
-        epd_gfx_draw_text(s_fb, 20, y, "Markdown プレビュー & 執筆テスト (H2)", f24b, EPD_GFX_BLACK);
-        y += f24b->line_height + 8;
-    }
-    if (f24) {
-        y = epd_gfx_draw_text_wrapped(
-            s_fb, 20, y, w - 40, epd_gfx_height() - 160, f24->line_height + 4, 0,
-            "日本語ライターズデック Phase 1 起動確認。ひらがな・カタカナ・漢字・ASCII を "
-            "Flash mmap + SRAM L1 / PSRAM L2 の2層キャッシュで高速描画します。",
-            f24, EPD_GFX_BLACK, true);
-        y += 10;
-    }
-
-    // Quote block preview
-    if (f20) {
-        int qy = y;
-        int qh = f20->line_height + 12;
-        epd_gfx_fill_rect(s_fb, 20, qy, 5, qh, EPD_GFX_BLACK);
-        epd_gfx_draw_text_truncated(s_fb, 34, qy + 6, w - 54,
-                                    "引用ブロック: 画面の縦横切替はロータリー長押し。", f20, EPD_GFX_BLACK);
-        y += qh + 12;
-    }
-
-    // Dithered code block preview (1bpp 25% halftone + border)
-    if (f16m) {
-        int ch = f16m->line_height * 2 + 16;
-        if (y + ch < epd_gfx_height() - 40) {
-            epd_gfx_fill_rect_dither(s_fb, 20, y, w - 40, ch, EPD_DITHER_25);
-            epd_gfx_rect(s_fb, 20, y, w - 40, ch, EPD_GFX_BLACK);
-            epd_gfx_fill_rect(s_fb, 28, y + 6, w - 56, f16m->line_height * 2 + 4, EPD_GFX_WHITE);
-            epd_gfx_draw_text(s_fb, 32, y + 8,
-                              "const epd_font_t *f = epd_jp_font_get(\"jp_24_reg\");\n"
-                              "// Rotary UP/DOWN: page | PUSH: rotate | BOOT: refresh",
-                              f16m, EPD_GFX_BLACK);
-            y += ch + 8;
-        }
-    }
-
-    if (f16 && y + 20 < epd_gfx_height() - 32) {
-        epd_gfx_draw_text(s_fb, 20, y, "☐ タスクリスト未完了   ☑ Phase 1 基盤構築", f16, EPD_GFX_BLACK);
-    }
-}
-
-static void render_page_font_cache(void)
-{
-    const epd_font_t *f24b = epd_jp_font_get("jp_24_bold");
-    const epd_font_t *f20  = epd_jp_font_get("jp_20_reg");
-    const epd_font_t *f16m = epd_jp_font_get("jp_16_mono");
-    int w = epd_gfx_width();
-    int y = 18;
+    int y = 14;
 
     if (f24b) {
-        epd_gfx_draw_text(s_fb, 20, y, "Font Partition & 2-Tier Cache Stats", f24b, EPD_GFX_BLACK);
+        epd_gfx_draw_text(s_draw_fb, 16, y, "ESPresso-Deck  ノート一覧", f24b, EPD_GFX_BLACK);
         y += f24b->line_height + 6;
-        epd_gfx_hline(s_fb, 20, y, w - 40, EPD_GFX_BLACK);
-        y += 12;
-    }
-
-    epd_jp_font_stats_t st;
-    epd_jp_font_get_stats(&st);
-
-    char buf[512];
-    snprintf(buf, sizeof(buf),
-             "Loaded Fonts : %u slots\n"
-             "L1 SRAM Hits : %lu  (arena: %lu B / 32768 B)\n"
-             "L2 PSRAM Hits: %lu  (entries: %lu / 4096, arena: %lu B)\n"
-             "Flash mmap   : %lu  (misses: %lu, L2 resets: %lu)\n"
-             "Free Internal: %u KB | Free PSRAM: %u KB",
-             (unsigned)epd_jp_font_count(),
-             (unsigned long)st.l1_hits, (unsigned long)st.l1_bytes_used,
-             (unsigned long)st.l2_hits, (unsigned long)st.l2_entries_used,
-             (unsigned long)st.l2_bytes_used,
-             (unsigned long)st.flash_hits, (unsigned long)st.misses,
-             (unsigned long)st.l2_resets,
-             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
-             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
-
-    if (f16m) {
-        y = epd_gfx_draw_text_wrapped(s_fb, 20, y, w - 40, epd_gfx_height() - 120,
-                                      f16m->line_height + 6, 0, buf, f16m, EPD_GFX_BLACK, false);
-        y += 12;
+        epd_gfx_hline(s_draw_fb, 16, y, w - 32, EPD_GFX_BLACK);
+        y += 8;
     }
 
     if (f20) {
-        char list[256] = "Slots: ";
-        for (size_t i = 0; i < epd_jp_font_count(); i++) {
-            const char *nm = epd_jp_font_name_at(i);
-            if (nm && strlen(list) + strlen(nm) + 3 < sizeof(list)) {
-                if (i > 0) strcat(list, ", ");
-                strcat(list, nm);
+        int row_h = f20->line_height + 10;
+        int max_rows = (h - y - 34) / row_h;
+        if (max_rows < 1) max_rows = 1;
+
+        int total_items = (int)s_file_count + 1; /* 0 = New Note */
+        int start = 0;
+        if (s_file_cursor >= max_rows) {
+            start = s_file_cursor - max_rows + 1;
+        }
+
+        for (int i = start; i < total_items && i < start + max_rows; i++) {
+            bool selected = (i == s_file_cursor);
+            if (selected) {
+                epd_gfx_fill_rounded_rect(s_draw_fb, 14, y, w - 28, row_h - 2, 4, EPD_GFX_BLACK);
             }
+
+            char label[192];
+            if (i == 0) {
+                snprintf(label, sizeof(label), "[+] 新規ノート作成");
+            } else {
+                const sd_file_entry_t *e = &s_files[i - 1];
+                if (e->is_dir) {
+                    snprintf(label, sizeof(label), "[DIR] %s", e->name);
+                } else {
+                    snprintf(label, sizeof(label), "%s  (%u B)", e->name, (unsigned)e->size);
+                }
+            }
+
+            epd_gfx_draw_text_truncated(s_draw_fb, 24, y + 4, w - 48, label, f20,
+                                        selected ? EPD_GFX_WHITE : EPD_GFX_BLACK);
+            y += row_h;
         }
-        epd_gfx_draw_text_wrapped(s_fb, 20, y, w - 40, epd_gfx_height() - 36,
-                                  f20->line_height + 4, 0, list, f20, EPD_GFX_BLACK, true);
+    }
+
+    /* Status bar */
+    if (f16) {
+        int bar_y = h - 28;
+        epd_gfx_fill_rect(s_draw_fb, 0, bar_y, w, 28, EPD_GFX_WHITE);
+        epd_gfx_hline(s_draw_fb, 0, bar_y, w, EPD_GFX_BLACK);
+        char ble[48];
+        format_ble_status(ble, sizeof(ble));
+        char left[96];
+        snprintf(left, sizeof(left), "UP/DN:選択 PUSH:開く 長押:BLEスキャン | %s", ble);
+        epd_gfx_draw_text_truncated(s_draw_fb, 10, bar_y + 5, w - 110, left, f16, EPD_GFX_BLACK);
+
+        int pct = pmic_get_battery_percentage();
+        char bat[24];
+        snprintf(bat, sizeof(bat), (pct >= 0) ? "BAT:%d%%" : "BAT:--", pct);
+        int bw = epd_gfx_measure_text(f16, bat) + 10;
+        epd_gfx_draw_text(s_draw_fb, w - bw - 8, bar_y + 5, bat, f16, EPD_GFX_BLACK);
     }
 }
 
-static void render_page_sd_files(void)
+static void render_ui(bool force_full)
 {
-    const epd_font_t *f24b = epd_jp_font_get("jp_24_bold");
-    const epd_font_t *f20  = epd_jp_font_get("jp_20_reg");
-    int w = epd_gfx_width();
-    int y = 18;
-
-    if (f24b) {
-        epd_gfx_draw_text(s_fb, 20, y, "SD Card (/sdcard/notes)", f24b, EPD_GFX_BLACK);
-        y += f24b->line_height + 6;
-        epd_gfx_hline(s_fb, 20, y, w - 40, EPD_GFX_BLACK);
-        y += 12;
+    if (s_view == APP_VIEW_FILE_LIST) {
+        render_file_list_view();
+    } else {
+        char ble[48];
+        format_ble_status(ble, sizeof(ble));
+        editor_render(&s_editor, s_draw_fb, esp_timer_get_time(),
+                      ble, pmic_get_battery_percentage(), pmic_is_charging());
     }
-
-    if (!f20) return;
-
-    if (!sd_storage_is_mounted()) {
-        epd_gfx_draw_text(s_fb, 20, y, "SDカードが未挿入またはマウント失敗です。", f20, EPD_GFX_BLACK);
-        return;
-    }
-
-    sd_file_entry_t entries[16];
-    size_t count = 0;
-    if (sd_storage_list_notes(SD_NOTES_DIR, entries, 16, &count) != ESP_OK || count == 0) {
-        epd_gfx_draw_text(s_fb, 20, y, "notes フォルダに .md / .txt ファイルがありません。", f20, EPD_GFX_BLACK);
-        return;
-    }
-
-    for (size_t i = 0; i < count && y + f20->line_height < epd_gfx_height() - 36; i++) {
-        char line[192];
-        if (entries[i].is_dir) {
-            snprintf(line, sizeof(line), "[DIR] %s", entries[i].name);
-        } else {
-            snprintf(line, sizeof(line), "%s  (%u B)", entries[i].name, (unsigned)entries[i].size);
-        }
-        epd_gfx_draw_text_truncated(s_fb, 20, y, w - 40, line, f20, EPD_GFX_BLACK);
-        y += f20->line_height + 6;
-    }
-}
-
-static void render_current_page(bool partial)
-{
-    epd_gfx_clear(s_fb, EPD_GFX_WHITE);
-    switch (s_page) {
-        case DEMO_PAGE_TYPOGRAPHY: render_page_typography(); break;
-        case DEMO_PAGE_FONT_CACHE: render_page_font_cache(); break;
-        case DEMO_PAGE_SD_FILES:   render_page_sd_files(); break;
-        default: break;
-    }
-    draw_status_bar(NULL);
-    epd_3in97_display_frame(s_fb, partial);
+    submit_frame(force_full);
 }
 
 static void enter_deep_sleep(void)
 {
     ESP_LOGI(TAG, "Entering Deep Sleep...");
-    draw_status_bar("[OFF] Press BOOT to wake");
-    epd_3in97_display_frame(s_fb, false);
+    if (doc_buf_is_dirty(&s_editor.doc)) {
+        save_current_document(false);
+    }
+
+    /* Stop async EPD task cleanly before final synchronous sleep screen */
+    s_epd_task_stop = true;
+    if (s_epd_task_handle) {
+        xTaskNotifyGive(s_epd_task_handle);
+        vTaskDelay(pdMS_TO_TICKS(150));
+    }
+
+    editor_set_toast(&s_editor, "[OFF] BOOTボタンで復帰", esp_timer_get_time(), 60000000LL);
+    char ble[48] = "BLE:OFF";
+    editor_render(&s_editor, s_draw_fb, esp_timer_get_time(),
+                  ble, pmic_get_battery_percentage(), pmic_is_charging());
+    epd_3in97_display_frame(s_draw_fb, false);
     vTaskDelay(pdMS_TO_TICKS(300));
 
     input_driver_suspend();
+    ble_hid_kbd_power_down();
     board_audio_pa_force_off(true);
     epd_3in97_power_down();
     sd_storage_deinit();
@@ -298,11 +354,166 @@ static void enter_deep_sleep(void)
     esp_deep_sleep_start();
 }
 
+static void handle_file_list_select(void)
+{
+    if (s_file_cursor == 0) {
+        create_new_note();
+    } else if (s_file_cursor - 1 < (int)s_file_count) {
+        open_note_entry(&s_files[s_file_cursor - 1]);
+    }
+    render_ui(false);
+}
+
+static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool *out_force_full)
+{
+    s_last_activity_us = esp_timer_get_time();
+
+    if (evt->key == KBD_EVT_CONNECTED || evt->key == KBD_EVT_DISCONNECTED || evt->key == KBD_EVT_SCANNING) {
+        *out_need_render = true;
+        return;
+    }
+
+    if (s_view == APP_VIEW_FILE_LIST) {
+        int total = (int)s_file_count + 1;
+        if (evt->key == KBD_KEY_UP || (evt->key == KBD_KEY_CHAR && evt->ascii == 'k')) {
+            s_file_cursor = (s_file_cursor + total - 1) % total;
+            *out_need_render = true;
+        } else if (evt->key == KBD_KEY_DOWN || (evt->key == KBD_KEY_CHAR && evt->ascii == 'j')) {
+            s_file_cursor = (s_file_cursor + 1) % total;
+            *out_need_render = true;
+        } else if (evt->key == KBD_KEY_ENTER) {
+            handle_file_list_select();
+        } else if (evt->key == KBD_KEY_ESC) {
+            s_view = APP_VIEW_EDITOR;
+            *out_need_render = true;
+        }
+        return;
+    }
+
+    bool needs_redraw = false;
+    bool was_dirty = doc_buf_is_dirty(&s_editor.doc);
+    editor_action_t act = editor_handle_key(&s_editor, evt, &needs_redraw);
+    if (doc_buf_is_dirty(&s_editor.doc) && (!was_dirty || needs_redraw)) {
+        s_last_edit_us = s_last_activity_us;
+    }
+
+    switch (act) {
+        case EDITOR_ACTION_SAVE:
+            save_current_document(true);
+            *out_need_render = true;
+            return;
+        case EDITOR_ACTION_NEW_FILE:
+            create_new_note();
+            *out_need_render = true;
+            return;
+        case EDITOR_ACTION_OPEN_FILE_LIST:
+            if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
+            refresh_file_list();
+            s_view = APP_VIEW_FILE_LIST;
+            *out_need_render = true;
+            return;
+        case EDITOR_ACTION_TOGGLE_ROTATION: {
+            epd_rotation_t cur = epd_gfx_get_rotation();
+            epd_gfx_set_rotation(cur == EPD_ROT_LANDSCAPE_90 ? EPD_ROT_PORTRAIT_0 : EPD_ROT_LANDSCAPE_90);
+            *out_need_render = true;
+            *out_force_full = true;
+            return;
+        }
+        case EDITOR_ACTION_FULL_REFRESH:
+            *out_need_render = true;
+            *out_force_full = true;
+            return;
+        case EDITOR_ACTION_BLE_SCAN:
+            ble_hid_kbd_start_scan(20);
+            editor_set_toast(&s_editor, "BLEキーボードをスキャン中...", esp_timer_get_time(), 3000000LL);
+            *out_need_render = true;
+            return;
+        case EDITOR_ACTION_BLE_CLEAR_BONDS:
+            ble_hid_kbd_clear_bonds();
+            ble_hid_kbd_start_scan(20);
+            editor_set_toast(&s_editor, "BLEボンド消去・再スキャン中", esp_timer_get_time(), 3000000LL);
+            *out_need_render = true;
+            return;
+        case EDITOR_ACTION_NONE:
+        default:
+            if (needs_redraw) {
+                *out_need_render = true;
+            }
+            break;
+    }
+}
+
+static void handle_button_event(const input_event_t *evt)
+{
+    s_last_activity_us = esp_timer_get_time();
+
+    switch (evt->type) {
+        case INPUT_EVENT_ROTARY_UP:
+            if (s_view == APP_VIEW_FILE_LIST) {
+                int total = (int)s_file_count + 1;
+                s_file_cursor = (s_file_cursor + total - 1) % total;
+                render_ui(false);
+            } else {
+                for (int i = 0; i < 4; i++) doc_buf_move_up(&s_editor.doc);
+                render_ui(false);
+            }
+            break;
+
+        case INPUT_EVENT_ROTARY_DOWN:
+            if (s_view == APP_VIEW_FILE_LIST) {
+                int total = (int)s_file_count + 1;
+                s_file_cursor = (s_file_cursor + 1) % total;
+                render_ui(false);
+            } else {
+                for (int i = 0; i < 4; i++) doc_buf_move_down(&s_editor.doc);
+                render_ui(false);
+            }
+            break;
+
+        case INPUT_EVENT_ROTARY_PUSH_TAP:
+            if (s_view == APP_VIEW_FILE_LIST) {
+                handle_file_list_select();
+            } else {
+                if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
+                refresh_file_list();
+                s_view = APP_VIEW_FILE_LIST;
+                render_ui(false);
+            }
+            break;
+
+        case INPUT_EVENT_ROTARY_PUSH_LONG:
+            if (s_view == APP_VIEW_FILE_LIST) {
+                ble_hid_kbd_start_scan(20);
+                render_ui(false);
+            } else {
+                epd_rotation_t cur = epd_gfx_get_rotation();
+                epd_gfx_set_rotation(cur == EPD_ROT_LANDSCAPE_90 ? EPD_ROT_PORTRAIT_0 : EPD_ROT_LANDSCAPE_90);
+                render_ui(true);
+            }
+            break;
+
+        case INPUT_EVENT_BOOT_TAP:
+            render_ui(true);
+            break;
+
+        case INPUT_EVENT_POWER_STATUS_CHANGED:
+            render_ui(false);
+            break;
+
+        case INPUT_EVENT_PWR_TAP:
+        case INPUT_EVENT_PWR_HOLD_5S:
+            enter_deep_sleep();
+            break;
+
+        default:
+            break;
+    }
+}
+
 void app_main(void)
 {
-    ESP_LOGI(TAG, "=== ESPresso-Deck Phase 1 Boot ===");
+    ESP_LOGI(TAG, "=== ESPresso-Deck Phase 2 Boot ===");
 
-    /* Release deep sleep GPIO holds and keep speaker PA strictly OFF */
     gpio_deep_sleep_hold_dis();
     rtc_gpio_hold_dis(GPIO_ROTARY_UP);
     rtc_gpio_hold_dis(GPIO_ROTARY_PUSH);
@@ -325,61 +536,89 @@ void app_main(void)
     rtc_sync_system_time();
 
     s_input_queue = xQueueCreate(16, sizeof(input_event_t));
+    s_kbd_queue = xQueueCreate(64, sizeof(kbd_event_t));
     ESP_ERROR_CHECK(input_driver_init(s_input_queue, s_i2c_bus, s_i2c_mutex));
 
     sd_storage_init();
     ESP_ERROR_CHECK(epd_3in97_init());
     epd_jp_font_init();
 
-    s_fb = (uint8_t *)heap_caps_malloc(EPD_3IN97_FRAME_BUFFER_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!s_fb) {
-        s_fb = (uint8_t *)malloc(EPD_3IN97_FRAME_BUFFER_SIZE);
-    }
-    ESP_ERROR_CHECK(s_fb ? ESP_OK : ESP_ERR_NO_MEM);
+    s_draw_fb = alloc_psram_fb();
+    s_shared_fb = alloc_psram_fb();
+    s_tx_fb = alloc_psram_fb();
+    s_fb_mutex = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK((s_draw_fb && s_shared_fb && s_tx_fb && s_fb_mutex) ? ESP_OK : ESP_ERR_NO_MEM);
 
+    ESP_ERROR_CHECK(editor_init(&s_editor) ? ESP_OK : ESP_ERR_NO_MEM);
     epd_gfx_set_rotation(EPD_ROT_LANDSCAPE_90);
-    render_current_page(false);
+
+    /* Open most recent file if available, else create a fresh note */
+    refresh_file_list();
+    bool opened = false;
+    for (size_t i = 0; i < s_file_count; i++) {
+        if (!s_files[i].is_dir) {
+            open_note_entry(&s_files[i]);
+            opened = true;
+            break;
+        }
+    }
+    if (!opened) {
+        create_new_note();
+    }
+
+    /* Start decoupled EPD render task on Core 1 */
+    xTaskCreatePinnedToCore(epd_render_task, "epd_render", 4096, NULL, 4, &s_epd_task_handle, 1);
+    render_ui(true);
+
+    /* Start BLE HID Host (NimBLE esp_hidh) */
+    esp_err_t ble_err = ble_hid_kbd_init(s_kbd_queue);
+    if (ble_err != ESP_OK) {
+        ESP_LOGE(TAG, "BLE HID init failed: %s", esp_err_to_name(ble_err));
+        editor_set_toast(&s_editor, "BLE初期化失敗", esp_timer_get_time(), 4000000LL);
+        render_ui(false);
+    }
+
     s_last_activity_us = esp_timer_get_time();
 
-    input_event_t evt;
+    /* Main UI event loop (drains all queued keystrokes before submitting 1 coalesced EPD frame!) */
     for (;;) {
-        if (xQueueReceive(s_input_queue, &evt, pdMS_TO_TICKS(1000)) == pdTRUE) {
-            s_last_activity_us = esp_timer_get_time();
-            switch (evt.type) {
-                case INPUT_EVENT_ROTARY_UP:
-                    s_page = (demo_page_t)((s_page + DEMO_PAGE_COUNT - 1) % DEMO_PAGE_COUNT);
-                    render_current_page(true);
-                    break;
-                case INPUT_EVENT_ROTARY_DOWN:
-                    s_page = (demo_page_t)((s_page + 1) % DEMO_PAGE_COUNT);
-                    render_current_page(true);
-                    break;
-                case INPUT_EVENT_ROTARY_PUSH_TAP:
-                case INPUT_EVENT_ROTARY_PUSH_LONG: {
-                    epd_rotation_t cur = epd_gfx_get_rotation();
-                    epd_gfx_set_rotation(cur == EPD_ROT_LANDSCAPE_90 ? EPD_ROT_PORTRAIT_0 : EPD_ROT_LANDSCAPE_90);
-                    render_current_page(false);
-                    break;
-                }
-                case INPUT_EVENT_BOOT_TAP:
-                    render_current_page(false);
-                    break;
-                case INPUT_EVENT_POWER_STATUS_CHANGED:
-                    draw_status_bar(NULL);
-                    epd_3in97_display_frame(s_fb, true);
-                    break;
-                case INPUT_EVENT_PWR_TAP:
-                case INPUT_EVENT_PWR_HOLD_5S:
-                    enter_deep_sleep();
-                    break;
-                default:
-                    break;
+        bool drained_any = false;
+        bool kbd_need_render = false;
+        bool kbd_force_full = false;
+        kbd_event_t kevt;
+        while (xQueueReceive(s_kbd_queue, &kevt, 0) == pdTRUE) {
+            handle_kbd_event(&kevt, &kbd_need_render, &kbd_force_full);
+            drained_any = true;
+        }
+        if (kbd_need_render) {
+            render_ui(kbd_force_full);
+        }
+
+        input_event_t ievt;
+        while (xQueueReceive(s_input_queue, &ievt, 0) == pdTRUE) {
+            handle_button_event(&ievt);
+            drained_any = true;
+        }
+
+        if (!drained_any) {
+            vTaskDelay(pdMS_TO_TICKS(15));
+        }
+
+        int64_t now = esp_timer_get_time();
+
+        /* Auto-save dirty document 5s after last edit */
+        if (s_view == APP_VIEW_EDITOR &&
+            doc_buf_is_dirty(&s_editor.doc) &&
+            s_last_edit_us > 0 &&
+            (now - s_last_edit_us) >= AUTO_SAVE_DELAY_US) {
+            if (save_current_document(false)) {
+                render_ui(false);
             }
-        } else {
-            int64_t idle_ms = (esp_timer_get_time() - s_last_activity_us) / 1000LL;
-            if (idle_ms >= IDLE_SLEEP_TIMEOUT_MS) {
-                enter_deep_sleep();
-            }
+        }
+
+        /* Idle Deep Sleep */
+        if ((now - s_last_activity_us) / 1000LL >= IDLE_SLEEP_TIMEOUT_MS) {
+            enter_deep_sleep();
         }
     }
 }

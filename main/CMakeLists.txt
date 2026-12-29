@@ -7,7 +7,13 @@ idf_component_register(
         "rtc_pcf85063.c"
         "input_driver.c"
         "sd_storage.c"
+        "ble_hid_kbd.c"
+        "jp_input.c"
+        "doc_buffer.c"
+        "editor_ui.c"
     REQUIRES
+        bt
+        esp_hid
         esp_system
         esp_event
         nvs_flash
