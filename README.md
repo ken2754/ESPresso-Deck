@@ -131,3 +131,10 @@ gcc -O2 -Wall -Wextra -Werror -DEPDF_HOST_TEST -DDECK_HOST_TEST -Imain -I/usr/in
 ## セキュリティ / 公開前提の運用ルール
 
 認証情報（`credentials.json`, `token.json`, `.env`, API キー等）はすべて `.gitignore` で除外されています。設定値は端末の NVS（SoftAP 設定ポータル経由）または実行時設定でのみ扱います。
+
+## ライセンス
+
+本プロジェクトは **MIT License** の下で公開されます（詳細は [LICENSE](LICENSE) を参照）。
+
+- 同梱外部ライブラリ: [md4c](components/md4c/LICENSE.md)（MIT License）
+- フォントデータ（`main/jp_fonts.bin`）は本リポジトリに含めず再配布しません。ビルド前に各自の環境で `tools/gen_jp_fonts.py` を用いて生成してください（標準設定では SIL OFL-1.1 の Noto Sans CJK JP を参照します）。
