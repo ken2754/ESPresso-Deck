@@ -1,0 +1,66 @@
+# ==========================================
+# ESP-IDF / C / C++ build artifacts
+# ==========================================
+build/
+sdkconfig
+sdkconfig.old
+dependencies.lock
+managed_components/
+
+# Generated font pack binary (regenerate via: python3 tools/gen_jp_fonts.py)
+main/jp_fonts.bin
+*.epdf
+
+# ==========================================
+# Secrets / Credentials (keep clean for future public release!)
+# ==========================================
+credentials.json
+client_secret*.json
+token.json
+service_account.json
+*_secret*
+*secrets*.json
+*secrets*.h
+wifi_config.json
+*.pem
+*.key
+*.p12
+.env
+.env.*
+!.env.example
+
+# ==========================================
+# Python / Tooling
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+env/
+.pytest_cache/
+.coverage
+
+# ==========================================
+# Host unit tests / scratch binaries
+# ==========================================
+tests/host/build/
+*.out
+
+# ==========================================
+# Editor / OS
+# ==========================================
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+.idea/
+*.log
+tmp/
+temp/

@@ -1,0 +1,30 @@
+idf_component_register(
+    SRCS
+        "main.c"
+        "epd_3in97.c"
+        "epd_gfx.c"
+        "epd_jp_font.c"
+        "rtc_pcf85063.c"
+        "input_driver.c"
+        "sd_storage.c"
+    REQUIRES
+        esp_system
+        esp_event
+        nvs_flash
+        freertos
+        esp_driver_gpio
+        esp_driver_i2c
+        esp_driver_spi
+        esp_driver_sdspi
+        fatfs
+        log
+        heap
+        esp_psram
+        esp_pm
+        esp_common
+        esp_timer
+        esp_partition
+        esp_netif
+        lwip
+        cjson
+)
