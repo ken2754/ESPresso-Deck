@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include "driver/gpio.h"
@@ -19,12 +20,14 @@
 
 #include "ble_hid_kbd.h"
 #include "board_pins.h"
+#include "bookmarks.h"
 #include "doc_buffer.h"
 #include "editor_ui.h"
 #include "epd_3in97.h"
 #include "epd_gfx.h"
 #include "epd_jp_font.h"
 #include "input_driver.h"
+#include "reader_engine.h"
 #include "rtc_pcf85063.h"
 #include "sd_storage.h"
 
@@ -36,6 +39,7 @@ static const char *TAG = "DECK_MAIN";
 
 typedef enum {
     APP_VIEW_EDITOR = 0,
+    APP_VIEW_READER,
     APP_VIEW_FILE_LIST,
 } app_view_t;
 
@@ -55,6 +59,11 @@ static volatile bool s_frame_force_full = false;
 static volatile bool s_epd_task_stop = false;
 
 static editor_state_t s_editor;
+static reader_doc_t s_reader;
+static size_t s_reader_page = 0;
+static int s_reader_font_idx = 1; /* 20px default for reader */
+static bool s_reader_raw_mode = false;
+
 static app_view_t s_view = APP_VIEW_EDITOR;
 static sd_file_entry_t s_files[FILE_LIST_MAX_ITEMS];
 static size_t s_file_count = 0;
@@ -67,6 +76,13 @@ static uint8_t *alloc_psram_fb(void)
 {
     uint8_t *p = (uint8_t *)heap_caps_malloc(EPD_3IN97_FRAME_BUFFER_SIZE, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     return p ? p : (uint8_t *)malloc(EPD_3IN97_FRAME_BUFFER_SIZE);
+}
+
+static bool filename_is_markdown(const char *name)
+{
+    if (!name) return false;
+    size_t len = strlen(name);
+    return (len > 3 && strcasecmp(name + len - 3, ".md") == 0);
 }
 
 static esp_err_t init_i2c_bus(void)
@@ -165,11 +181,60 @@ static bool save_current_document(bool show_toast)
     return false;
 }
 
-static void create_new_note(void)
+static void save_reader_bookmark(void)
+{
+    if (s_editor.filename[0] == '\0') return;
+    reader_bookmark_t bm = {
+        .permille = reader_doc_permille_for_page(&s_reader, s_reader_page),
+        .font_size_idx = s_reader_font_idx,
+        .raw_text = s_reader_raw_mode,
+    };
+    bookmarks_save(s_editor.filename, &bm);
+}
+
+static void relayout_reader(int restore_permille)
+{
+    size_t len = 0;
+    char *all = doc_buf_extract_all(&s_editor.doc, &len);
+    bool use_md = (!s_reader_raw_mode) && filename_is_markdown(s_editor.filename);
+    reader_doc_layout(&s_reader, all ? all : "", len, use_md, s_reader_font_idx);
+    free(all);
+    s_reader_page = reader_doc_page_for_permille(&s_reader, restore_permille);
+}
+
+static void enter_reader_view(bool load_saved_bookmark)
 {
     if (doc_buf_is_dirty(&s_editor.doc)) {
         save_current_document(false);
     }
+
+    int target_permille = 0;
+    if (load_saved_bookmark) {
+        reader_bookmark_t bm;
+        if (bookmarks_load(s_editor.filename, &bm)) {
+            target_permille = bm.permille;
+            s_reader_font_idx = bm.font_size_idx;
+            s_reader_raw_mode = bm.raw_text;
+        } else {
+            s_reader_raw_mode = false;
+        }
+    }
+
+    relayout_reader(target_permille);
+    s_view = APP_VIEW_READER;
+}
+
+static void leave_reader_to_editor(void)
+{
+    save_reader_bookmark();
+    editor_set_font_size(&s_editor, s_editor.font_size_idx); /* Restore editor SRAM L1 font */
+    s_view = APP_VIEW_EDITOR;
+}
+
+static void create_new_note(void)
+{
+    if (s_view == APP_VIEW_READER) save_reader_bookmark();
+    if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
 
     time_t now = time(NULL);
     struct tm tm;
@@ -193,12 +258,11 @@ static void create_new_note(void)
     s_view = APP_VIEW_EDITOR;
 }
 
-static void open_note_entry(const sd_file_entry_t *ent)
+static void open_note_entry(const sd_file_entry_t *ent, bool open_in_reader)
 {
     if (!ent || ent->is_dir) return;
-    if (doc_buf_is_dirty(&s_editor.doc)) {
-        save_current_document(false);
-    }
+    if (s_view == APP_VIEW_READER) save_reader_bookmark();
+    if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
 
     char full[256];
     snprintf(full, sizeof(full), "%s/%s", SD_NOTES_DIR, ent->name);
@@ -210,7 +274,11 @@ static void open_note_entry(const sd_file_entry_t *ent)
         doc_buf_load(&s_editor.doc, buf, len);
         free(buf);
         editor_set_file(&s_editor, ent->name, full);
-        s_view = APP_VIEW_EDITOR;
+        if (open_in_reader) {
+            enter_reader_view(true);
+        } else {
+            s_view = APP_VIEW_EDITOR;
+        }
     } else {
         editor_set_toast(&s_editor, "ファイル読込失敗", esp_timer_get_time(), 2500000LL);
     }
@@ -250,7 +318,7 @@ static void render_file_list_view(void)
         int max_rows = (h - y - 34) / row_h;
         if (max_rows < 1) max_rows = 1;
 
-        int total_items = (int)s_file_count + 1; /* 0 = New Note */
+        int total_items = (int)s_file_count + 1;
         int start = 0;
         if (s_file_cursor >= max_rows) {
             start = s_file_cursor - max_rows + 1;
@@ -280,15 +348,14 @@ static void render_file_list_view(void)
         }
     }
 
-    /* Status bar */
     if (f16) {
         int bar_y = h - 28;
         epd_gfx_fill_rect(s_draw_fb, 0, bar_y, w, 28, EPD_GFX_WHITE);
         epd_gfx_hline(s_draw_fb, 0, bar_y, w, EPD_GFX_BLACK);
         char ble[48];
         format_ble_status(ble, sizeof(ble));
-        char left[96];
-        snprintf(left, sizeof(left), "UP/DN:選択 PUSH:開く 長押:BLEスキャン | %s", ble);
+        char left[112];
+        snprintf(left, sizeof(left), "Enter:編集 r:リーダー PUSH:開く 長押:BLE | %s", ble);
         epd_gfx_draw_text_truncated(s_draw_fb, 10, bar_y + 5, w - 110, left, f16, EPD_GFX_BLACK);
 
         int pct = pmic_get_battery_percentage();
@@ -301,13 +368,18 @@ static void render_file_list_view(void)
 
 static void render_ui(bool force_full)
 {
+    char ble[48];
+    format_ble_status(ble, sizeof(ble));
+    int bat = pmic_get_battery_percentage();
+    bool chg = pmic_is_charging();
+
     if (s_view == APP_VIEW_FILE_LIST) {
         render_file_list_view();
+    } else if (s_view == APP_VIEW_READER) {
+        reader_doc_render_page(&s_reader, s_reader_page, s_draw_fb,
+                               s_editor.filename, ble, bat, chg);
     } else {
-        char ble[48];
-        format_ble_status(ble, sizeof(ble));
-        editor_render(&s_editor, s_draw_fb, esp_timer_get_time(),
-                      ble, pmic_get_battery_percentage(), pmic_is_charging());
+        editor_render(&s_editor, s_draw_fb, esp_timer_get_time(), ble, bat, chg);
     }
     submit_frame(force_full);
 }
@@ -315,21 +387,27 @@ static void render_ui(bool force_full)
 static void enter_deep_sleep(void)
 {
     ESP_LOGI(TAG, "Entering Deep Sleep...");
-    if (doc_buf_is_dirty(&s_editor.doc)) {
+    if (s_view == APP_VIEW_READER) {
+        save_reader_bookmark();
+    } else if (doc_buf_is_dirty(&s_editor.doc)) {
         save_current_document(false);
     }
 
-    /* Stop async EPD task cleanly before final synchronous sleep screen */
     s_epd_task_stop = true;
     if (s_epd_task_handle) {
         xTaskNotifyGive(s_epd_task_handle);
         vTaskDelay(pdMS_TO_TICKS(150));
     }
 
-    editor_set_toast(&s_editor, "[OFF] BOOTボタンで復帰", esp_timer_get_time(), 60000000LL);
-    char ble[48] = "BLE:OFF";
-    editor_render(&s_editor, s_draw_fb, esp_timer_get_time(),
-                  ble, pmic_get_battery_percentage(), pmic_is_charging());
+    if (s_view == APP_VIEW_READER) {
+        reader_doc_render_page(&s_reader, s_reader_page, s_draw_fb,
+                               s_editor.filename, "[OFF]",
+                               pmic_get_battery_percentage(), pmic_is_charging());
+    } else {
+        editor_set_toast(&s_editor, "[OFF] BOOTボタンで復帰", esp_timer_get_time(), 60000000LL);
+        editor_render(&s_editor, s_draw_fb, esp_timer_get_time(),
+                      "BLE:OFF", pmic_get_battery_percentage(), pmic_is_charging());
+    }
     epd_3in97_display_frame(s_draw_fb, false);
     vTaskDelay(pdMS_TO_TICKS(300));
 
@@ -354,14 +432,129 @@ static void enter_deep_sleep(void)
     esp_deep_sleep_start();
 }
 
-static void handle_file_list_select(void)
+static void handle_file_list_select(bool force_reader)
 {
     if (s_file_cursor == 0) {
         create_new_note();
     } else if (s_file_cursor - 1 < (int)s_file_count) {
-        open_note_entry(&s_files[s_file_cursor - 1]);
+        /* Standalone handheld (no BLE keyboard) defaults to Reader mode */
+        bool open_reader = force_reader || (!ble_hid_kbd_is_connected());
+        open_note_entry(&s_files[s_file_cursor - 1], open_reader);
     }
     render_ui(false);
+}
+
+static void handle_reader_kbd(const kbd_event_t *evt, bool *out_need_render, bool *out_force_full)
+{
+    bool ctrl = (evt->modifiers & KBD_MOD_CTRL) != 0;
+    size_t pages = reader_doc_page_count(&s_reader);
+
+    if (ctrl && evt->key == KBD_KEY_CHAR) {
+        char lc = (evt->ascii >= 'A' && evt->ascii <= 'Z') ? (char)(evt->ascii + 32) : evt->ascii;
+        switch (lc) {
+            case 'm':
+                leave_reader_to_editor();
+                *out_need_render = true;
+                *out_force_full = true;
+                return;
+            case 'o':
+                save_reader_bookmark();
+                refresh_file_list();
+                s_view = APP_VIEW_FILE_LIST;
+                *out_need_render = true;
+                return;
+            case 'r': {
+                int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
+                epd_rotation_t cur = epd_gfx_get_rotation();
+                epd_gfx_set_rotation(cur == EPD_ROT_LANDSCAPE_90 ? EPD_ROT_PORTRAIT_0 : EPD_ROT_LANDSCAPE_90);
+                relayout_reader(pm);
+                *out_need_render = true;
+                *out_force_full = true;
+                return;
+            }
+            case 'l':
+                *out_need_render = true;
+                *out_force_full = true;
+                return;
+            case '1': case '2': case '3': {
+                int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
+                s_reader_font_idx = lc - '1';
+                relayout_reader(pm);
+                *out_need_render = true;
+                return;
+            }
+            default:
+                break;
+        }
+    }
+
+    switch (evt->key) {
+        case KBD_KEY_RIGHT:
+        case KBD_KEY_DOWN:
+        case KBD_KEY_PAGE_DOWN:
+            if (s_reader_page + 1 < pages) {
+                s_reader_page++;
+                *out_need_render = true;
+            }
+            break;
+        case KBD_KEY_LEFT:
+        case KBD_KEY_UP:
+        case KBD_KEY_PAGE_UP:
+        case KBD_KEY_BACKSPACE:
+            if (s_reader_page > 0) {
+                s_reader_page--;
+                *out_need_render = true;
+            }
+            break;
+        case KBD_KEY_HOME:
+            s_reader_page = 0;
+            *out_need_render = true;
+            break;
+        case KBD_KEY_END:
+            s_reader_page = (pages > 0) ? (pages - 1) : 0;
+            *out_need_render = true;
+            break;
+        case KBD_KEY_ESC:
+            save_reader_bookmark();
+            refresh_file_list();
+            s_view = APP_VIEW_FILE_LIST;
+            *out_need_render = true;
+            break;
+        case KBD_KEY_CHAR:
+            if (evt->ascii == ' ' || evt->ascii == 'j') {
+                if (s_reader_page + 1 < pages) { s_reader_page++; *out_need_render = true; }
+            } else if (evt->ascii == 'k') {
+                if (s_reader_page > 0) { s_reader_page--; *out_need_render = true; }
+            } else if (evt->ascii == 'g') {
+                s_reader_page = 0; *out_need_render = true;
+            } else if (evt->ascii == 'G') {
+                s_reader_page = (pages > 0) ? (pages - 1) : 0; *out_need_render = true;
+            } else if (evt->ascii == 'e') {
+                leave_reader_to_editor();
+                *out_need_render = true;
+                *out_force_full = true;
+            } else if (evt->ascii == 'm') {
+                int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
+                s_reader_raw_mode = !s_reader_raw_mode;
+                relayout_reader(pm);
+                *out_need_render = true;
+            } else if (evt->ascii == 'r') {
+                int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
+                epd_rotation_t cur = epd_gfx_get_rotation();
+                epd_gfx_set_rotation(cur == EPD_ROT_LANDSCAPE_90 ? EPD_ROT_PORTRAIT_0 : EPD_ROT_LANDSCAPE_90);
+                relayout_reader(pm);
+                *out_need_render = true;
+                *out_force_full = true;
+            } else if (evt->ascii >= '1' && evt->ascii <= '3') {
+                int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
+                s_reader_font_idx = evt->ascii - '1';
+                relayout_reader(pm);
+                *out_need_render = true;
+            }
+            break;
+        default:
+            break;
+    }
 }
 
 static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool *out_force_full)
@@ -382,11 +575,18 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
             s_file_cursor = (s_file_cursor + 1) % total;
             *out_need_render = true;
         } else if (evt->key == KBD_KEY_ENTER) {
-            handle_file_list_select();
+            handle_file_list_select(false);
+        } else if (evt->key == KBD_KEY_CHAR && evt->ascii == 'r') {
+            handle_file_list_select(true);
         } else if (evt->key == KBD_KEY_ESC) {
             s_view = APP_VIEW_EDITOR;
             *out_need_render = true;
         }
+        return;
+    }
+
+    if (s_view == APP_VIEW_READER) {
+        handle_reader_kbd(evt, out_need_render, out_force_full);
         return;
     }
 
@@ -412,6 +612,11 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
             s_view = APP_VIEW_FILE_LIST;
             *out_need_render = true;
             return;
+        case EDITOR_ACTION_TOGGLE_READER:
+            enter_reader_view(true);
+            *out_need_render = true;
+            *out_force_full = true;
+            return;
         case EDITOR_ACTION_TOGGLE_ROTATION: {
             epd_rotation_t cur = epd_gfx_get_rotation();
             epd_gfx_set_rotation(cur == EPD_ROT_LANDSCAPE_90 ? EPD_ROT_PORTRAIT_0 : EPD_ROT_LANDSCAPE_90);
@@ -436,9 +641,7 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
             return;
         case EDITOR_ACTION_NONE:
         default:
-            if (needs_redraw) {
-                *out_need_render = true;
-            }
+            if (needs_redraw) *out_need_render = true;
             break;
     }
 }
@@ -453,6 +656,11 @@ static void handle_button_event(const input_event_t *evt)
                 int total = (int)s_file_count + 1;
                 s_file_cursor = (s_file_cursor + total - 1) % total;
                 render_ui(false);
+            } else if (s_view == APP_VIEW_READER) {
+                if (s_reader_page > 0) {
+                    s_reader_page--;
+                    render_ui(false);
+                }
             } else {
                 for (int i = 0; i < 4; i++) doc_buf_move_up(&s_editor.doc);
                 render_ui(false);
@@ -464,15 +672,43 @@ static void handle_button_event(const input_event_t *evt)
                 int total = (int)s_file_count + 1;
                 s_file_cursor = (s_file_cursor + 1) % total;
                 render_ui(false);
+            } else if (s_view == APP_VIEW_READER) {
+                if (s_reader_page + 1 < reader_doc_page_count(&s_reader)) {
+                    s_reader_page++;
+                    render_ui(false);
+                }
             } else {
                 for (int i = 0; i < 4; i++) doc_buf_move_down(&s_editor.doc);
                 render_ui(false);
             }
             break;
 
+        case INPUT_EVENT_ROTARY_UP_LONG:
+            if (s_view == APP_VIEW_READER) {
+                int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
+                s_reader_font_idx = (s_reader_font_idx + 1) % 3;
+                relayout_reader(pm);
+                render_ui(false);
+            }
+            break;
+
+        case INPUT_EVENT_ROTARY_DOWN_LONG:
+            if (s_view == APP_VIEW_READER) {
+                int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
+                s_reader_raw_mode = !s_reader_raw_mode;
+                relayout_reader(pm);
+                render_ui(false);
+            }
+            break;
+
         case INPUT_EVENT_ROTARY_PUSH_TAP:
             if (s_view == APP_VIEW_FILE_LIST) {
-                handle_file_list_select();
+                handle_file_list_select(false);
+            } else if (s_view == APP_VIEW_READER) {
+                save_reader_bookmark();
+                refresh_file_list();
+                s_view = APP_VIEW_FILE_LIST;
+                render_ui(false);
             } else {
                 if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
                 refresh_file_list();
@@ -485,6 +721,12 @@ static void handle_button_event(const input_event_t *evt)
             if (s_view == APP_VIEW_FILE_LIST) {
                 ble_hid_kbd_start_scan(20);
                 render_ui(false);
+            } else if (s_view == APP_VIEW_READER) {
+                int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
+                epd_rotation_t cur = epd_gfx_get_rotation();
+                epd_gfx_set_rotation(cur == EPD_ROT_LANDSCAPE_90 ? EPD_ROT_PORTRAIT_0 : EPD_ROT_LANDSCAPE_90);
+                relayout_reader(pm);
+                render_ui(true);
             } else {
                 epd_rotation_t cur = epd_gfx_get_rotation();
                 epd_gfx_set_rotation(cur == EPD_ROT_LANDSCAPE_90 ? EPD_ROT_PORTRAIT_0 : EPD_ROT_LANDSCAPE_90);
@@ -512,7 +754,7 @@ static void handle_button_event(const input_event_t *evt)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "=== ESPresso-Deck Phase 2 Boot ===");
+    ESP_LOGI(TAG, "=== ESPresso-Deck Phase 3 Boot ===");
 
     gpio_deep_sleep_hold_dis();
     rtc_gpio_hold_dis(GPIO_ROTARY_UP);
@@ -550,14 +792,14 @@ void app_main(void)
     ESP_ERROR_CHECK((s_draw_fb && s_shared_fb && s_tx_fb && s_fb_mutex) ? ESP_OK : ESP_ERR_NO_MEM);
 
     ESP_ERROR_CHECK(editor_init(&s_editor) ? ESP_OK : ESP_ERR_NO_MEM);
+    reader_doc_init(&s_reader);
     epd_gfx_set_rotation(EPD_ROT_LANDSCAPE_90);
 
-    /* Open most recent file if available, else create a fresh note */
     refresh_file_list();
     bool opened = false;
     for (size_t i = 0; i < s_file_count; i++) {
         if (!s_files[i].is_dir) {
-            open_note_entry(&s_files[i]);
+            open_note_entry(&s_files[i], false);
             opened = true;
             break;
         }
@@ -566,11 +808,9 @@ void app_main(void)
         create_new_note();
     }
 
-    /* Start decoupled EPD render task on Core 1 */
     xTaskCreatePinnedToCore(epd_render_task, "epd_render", 4096, NULL, 4, &s_epd_task_handle, 1);
     render_ui(true);
 
-    /* Start BLE HID Host (NimBLE esp_hidh) */
     esp_err_t ble_err = ble_hid_kbd_init(s_kbd_queue);
     if (ble_err != ESP_OK) {
         ESP_LOGE(TAG, "BLE HID init failed: %s", esp_err_to_name(ble_err));
@@ -580,7 +820,6 @@ void app_main(void)
 
     s_last_activity_us = esp_timer_get_time();
 
-    /* Main UI event loop (drains all queued keystrokes before submitting 1 coalesced EPD frame!) */
     for (;;) {
         bool drained_any = false;
         bool kbd_need_render = false;
@@ -606,7 +845,6 @@ void app_main(void)
 
         int64_t now = esp_timer_get_time();
 
-        /* Auto-save dirty document 5s after last edit */
         if (s_view == APP_VIEW_EDITOR &&
             doc_buf_is_dirty(&s_editor.doc) &&
             s_last_edit_us > 0 &&
@@ -616,7 +854,6 @@ void app_main(void)
             }
         }
 
-        /* Idle Deep Sleep */
         if ((now - s_last_activity_us) / 1000LL >= IDLE_SLEEP_TIMEOUT_MS) {
             enter_deep_sleep();
         }

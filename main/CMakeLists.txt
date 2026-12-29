@@ -11,7 +11,10 @@ idf_component_register(
         "jp_input.c"
         "doc_buffer.c"
         "editor_ui.c"
+        "reader_engine.c"
+        "bookmarks.c"
     REQUIRES
+        md4c
         bt
         esp_hid
         esp_system

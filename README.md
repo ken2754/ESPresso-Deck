@@ -16,21 +16,38 @@ Waveshare **ESP32-S3-ePaper-3.97**（800×480 SSD1677 / 16MB Flash / 8MB Octal P
   - **英数 (`EN`) / ひらがな (`かな`) / カタカナ (`カナ`)** リアルタイムローマ字変換エンジン（促音・撥音 `nn`/`n'`・和文句読点・Markdown 記号パススルー対応）
   - PSRAM 上の UTF-8 対応 **Gap Buffer + Undo/Redo (128 ステップ)**、3 バッファ非同期 Partial Refresh、SD 自動保存（5 秒デバウンス）
   - ロータリーボタン & キーボード両対応のノート一覧・新規作成 UI
-- **Phase 3（予定）: テキストリーダー & Markdown (`.md`) レンダリング (`md4c`)**
+- **Phase 3（完了）: テキストリーダー & Markdown (`.md`) レンダリング (`md4c`)**
+  - MIT ライセンスの C99 パーサ `md4c`（CommonMark + GFM: 見出し H1〜H3、太字、斜体、取り消し線、引用、箇条書き・タスクリスト `☐`/`☑`、25% 網掛けコードブロック、水平線、テーブル）を組み込み
+  - **日本語禁則処理**（行頭禁則・行末禁則）＋ 英文ワードラップ ＋ 見出し孤立防止ページネーション
+  - `/sdcard/.meta/bookmarks.json` によるパーミル（0〜1000）読書位置保存（縦横回転・フォントサイズ変更しても同じ位置を復元）
+  - キーボード未接続時は **本体 3 方向ロータリーボタン単体** で電子書籍リーダーとして完結
 - **Phase 4（予定）: オンデマンド Wi-Fi & Gemini API 漢字変換**
 - **Phase 5（予定）: Google Drive 任意ディレクトリ双方向同期 (Refresh Token 方式)**
 
-## エディタ操作ショートカット（US 配列）
+## 操作ショートカット（US 配列 & ロータリーボタン）
 
+### エディタ
 | キー | 動作 |
 |---|---|
 | `Ctrl+Space` / `CapsLock` | 入力モード切替 (`EN ↔ かな ↔ カナ`) |
 | `LANG1` / `LANG2` | 直接切替 (`かな` / `EN`、ZMK 拡張 NKRO 対応) |
 | `Ctrl+S` / `Ctrl+N` / `Ctrl+O` (`Esc`) | 手動保存 / 新規ノート作成 / ノート一覧 |
+| `Ctrl+M` | Markdown / テキストリーダー表示へ切替 |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | フォントサイズ切替 (16px / 20px / 24px + SRAM L1 更新) |
 | `Ctrl+R` / `Ctrl+L` | 画面回転 (横 800×480 ↔ 縦 480×800) / Full Refresh |
 | `Ctrl+B` / `Ctrl+Shift+B` | BLE スキャン開始 / ボンド全消去＆再スキャン |
+
+### テキスト / Markdown リーダー
+| 操作（キーボード / ロータリー） | 動作 |
+|---|---|
+| `→` `↓` `Space` `j` / ロータリー `DOWN` | 次のページ |
+| `←` `↑` `BS` `k` / ロータリー `UP` | 前のページ |
+| `m` / ロータリー `DOWN` 長押し | Markdown 描画 ↔ プレーンテキスト切替 |
+| `1` `2` `3` / ロータリー `UP` 長押し | フォントサイズ切替（読書位置保持） |
+| `r` (`Ctrl+R`) / ロータリー `PUSH` 長押し | 横 ↔ 縦回転（読書位置保持） |
+| `e` (`Ctrl+M`) | エディタへ戻る |
+| `Esc` (`Ctrl+O`) / ロータリー `PUSH` | しおり保存してノート一覧へ |
 
 ## クイックスタート
 
@@ -54,7 +71,7 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 ### 3. ホスト側ユニットテスト
 
-フォントキャッシュ・ZMK NKRO パーサ・ローマ字エンジン・Gap Buffer・エディタ描画を PC 上で一括検証できます：
+フォントキャッシュ・ZMK NKRO パーサ・ローマ字エンジン・Gap Buffer・Markdown リーダーを PC 上で一括検証できます：
 
 ```bash
 mkdir -p tests/host/build
@@ -68,6 +85,13 @@ gcc -O2 -Wall -Wextra -Werror -DEPDF_HOST_TEST -DDECK_HOST_TEST -Imain \
     main/doc_buffer.c main/editor_ui.c main/epd_jp_font.c main/epd_gfx.c \
     -o tests/host/build/test_phase2
 ./tests/host/build/test_phase2 main/jp_fonts.bin
+
+gcc -O2 -Wall -Wextra -Werror -DEPDF_HOST_TEST -DDECK_HOST_TEST -DMD4C_USE_UTF8 \
+    -Imain -Icomponents/md4c \
+    tests/host/test_phase3.c main/reader_engine.c components/md4c/md4c.c \
+    main/epd_jp_font.c main/epd_gfx.c \
+    -o tests/host/build/test_phase3
+./tests/host/build/test_phase3 main/jp_fonts.bin
 ```
 
 ## セキュリティ / 公開前提の運用ルール

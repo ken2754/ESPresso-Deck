@@ -145,6 +145,9 @@ editor_action_t editor_handle_key(editor_state_t *ed,
             case 'o':
                 flush_preedit_to_doc(ed, false);
                 return EDITOR_ACTION_OPEN_FILE_LIST;
+            case 'm':
+                flush_preedit_to_doc(ed, false);
+                return EDITOR_ACTION_TOGGLE_READER;
             case 'r':
                 return EDITOR_ACTION_TOGGLE_ROTATION;
             case 'l':
