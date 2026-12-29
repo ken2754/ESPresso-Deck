@@ -1,0 +1,5 @@
+# Font pack generator (tools/gen_jp_fonts.py)
+Pillow>=10.0.0
+
+# Google Drive OAuth 2.0 refresh token generator (tools/generate_token.py)
+google-auth-oauthlib>=1.2.0

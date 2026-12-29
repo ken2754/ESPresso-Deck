@@ -9,6 +9,7 @@
 #include "driver/rtc_io.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_pm.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -26,6 +27,7 @@
 #include "epd_3in97.h"
 #include "epd_gfx.h"
 #include "epd_jp_font.h"
+#include "gdrive_sync.h"
 #include "gemini_kanji.h"
 #include "google_auth.h"
 #include "google_client.h"
@@ -84,6 +86,10 @@ static int s_file_cursor = 0;
 static char *s_kanji_rollback_buf = NULL;
 static size_t s_kanji_rollback_len = 0;
 static size_t s_kanji_rollback_cursor = 0;
+
+/* Transient status banner (used across Editor/Reader/File List for Drive sync) */
+static char s_sync_banner[96] = {0};
+static int64_t s_sync_banner_until_us = 0;
 
 static int s_sleep_timeout_min = 15;
 static int64_t s_last_activity_us = 0;
@@ -425,8 +431,8 @@ static void render_file_list_view(void)
         epd_gfx_hline(s_draw_fb, 0, bar_y, w, EPD_GFX_BLACK);
         char ble[48];
         format_ble_status(ble, sizeof(ble));
-        char left[112];
-        snprintf(left, sizeof(left), "Enter:編集 r:リーダー PUSH:開く 長押:BLE | %s", ble);
+        char left[128];
+        snprintf(left, sizeof(left), "Enter:編集 r:読 g:Drive同期 長押:UP=同期/PUSH=BLE | %s", ble);
         epd_gfx_draw_text_truncated(s_draw_fb, 10, bar_y + 5, w - 110, left, f16, EPD_GFX_BLACK);
 
         int pct = pmic_get_battery_percentage();
@@ -439,6 +445,7 @@ static void render_file_list_view(void)
 
 static void render_ui(bool force_full)
 {
+    int64_t now = esp_timer_get_time();
     char ble[48];
     format_ble_status(ble, sizeof(ble));
     int bat = pmic_get_battery_percentage();
@@ -450,7 +457,7 @@ static void render_ui(bool force_full)
         reader_doc_render_page(&s_reader, s_reader_page, s_draw_fb,
                                s_editor.filename, ble, bat, chg);
     } else {
-        editor_render(&s_editor, s_draw_fb, esp_timer_get_time(), ble, bat, chg);
+        editor_render(&s_editor, s_draw_fb, now, ble, bat, chg);
         if (s_overlay == OVERLAY_GEMINI_MENU) {
             char mdl[64] = {0};
             get_gemini_model(mdl, sizeof(mdl));
@@ -462,6 +469,13 @@ static void render_ui(bool force_full)
                                   "[Enter] 確定して保存   [Esc] 変換前に戻す (.history にも退避済)");
         }
     }
+
+    if (s_sync_banner[0] != '\0' && now < s_sync_banner_until_us) {
+        render_overlay_banner("Google Drive 双方向同期", s_sync_banner);
+    } else if (s_sync_banner[0] != '\0') {
+        s_sync_banner[0] = '\0';
+    }
+
     submit_frame(force_full);
 }
 
@@ -585,6 +599,119 @@ static void run_gemini_conversion(bool whole_document)
     render_ui(true);
 }
 
+/* ---------- Google Drive 3-Way Bidirectional Sync (On-Demand Wi-Fi) ---------- */
+
+static void set_sync_banner(const char *msg, int64_t duration_us)
+{
+    if (msg && msg[0]) {
+        strncpy(s_sync_banner, msg, sizeof(s_sync_banner) - 1);
+        s_sync_banner[sizeof(s_sync_banner) - 1] = '\0';
+        s_sync_banner_until_us = esp_timer_get_time() + duration_us;
+    } else {
+        s_sync_banner[0] = '\0';
+        s_sync_banner_until_us = 0;
+    }
+}
+
+static void gdrive_progress_cb(const char *status_msg, void *ctx)
+{
+    (void)ctx;
+    set_sync_banner(status_msg, 60000000LL);
+    render_ui(false);
+}
+
+static void run_gdrive_sync(void)
+{
+    s_overlay = OVERLAY_NONE;
+    clear_kanji_rollback();
+
+    if (!sd_storage_is_mounted()) {
+        set_sync_banner("SD未マウント: 同期できません", 3000000LL);
+        render_ui(false);
+        return;
+    }
+    if (!has_google_token_json()) {
+        set_sync_banner("Google OAuth未設定 (設定ポータルでtoken.json登録)", 4000000LL);
+        render_ui(false);
+        return;
+    }
+
+    /* 1. Flush any unsaved edits & reader bookmark before syncing */
+    if (s_view == APP_VIEW_READER) {
+        save_reader_bookmark();
+    } else if (doc_buf_is_dirty(&s_editor.doc)) {
+        save_current_document(false);
+    }
+
+    /* 2. On-demand Wi-Fi connect */
+    set_sync_banner("Wi-Fi 接続中...", 30000000LL);
+    render_ui(false);
+
+    esp_err_t werr = wifi_manager_connect(10000);
+    if (werr != ESP_OK) {
+        set_sync_banner("Wi-Fi 接続失敗 (設定ポータルを確認)", 3500000LL);
+        render_ui(false);
+        return;
+    }
+
+    sntp_sync_init();
+
+    /* Compute active relative path under SD_NOTES_DIR (if any) */
+    const char *active_rel = NULL;
+    size_t notes_prefix_len = strlen(SD_NOTES_DIR);
+    if (strncmp(s_editor.full_path, SD_NOTES_DIR "/", notes_prefix_len + 1) == 0) {
+        active_rel = s_editor.full_path + notes_prefix_len + 1;
+    }
+
+    gdrive_sync_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+    char err_msg[64] = {0};
+
+    esp_err_t serr = gdrive_sync_run(active_rel, gdrive_progress_cb, NULL,
+                                     &stats, err_msg, sizeof(err_msg));
+
+    /* 3. Immediately shut down Wi-Fi RF for power saving & clean BLE coexistence */
+    google_http_close_client();
+    wifi_manager_disconnect();
+
+    /* 4. Refresh SD listing & reload current file if updated/deleted by Drive */
+    refresh_file_list();
+    if (stats.current_file_updated && s_editor.full_path[0]) {
+        char *buf = NULL;
+        size_t len = 0;
+        if (sd_storage_read_file(s_editor.full_path, &buf, &len, DOC_BUF_MAX_CAPACITY - 4096) == ESP_OK && buf) {
+            doc_buf_load(&s_editor.doc, buf, len);
+            free(buf);
+            if (s_view == APP_VIEW_READER) {
+                int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
+                relayout_reader(pm);
+            }
+        } else {
+            /* Active file was deleted remotely -> switch to file list safely */
+            s_view = APP_VIEW_FILE_LIST;
+        }
+    }
+
+    if (serr == ESP_OK || stats.summary[0] != '\0') {
+        const char *msg = stats.summary[0] ? stats.summary : "Google Drive 同期完了";
+        if (s_view == APP_VIEW_EDITOR) {
+            set_sync_banner("", 0);
+            editor_set_toast(&s_editor, msg, esp_timer_get_time(), 4000000LL);
+        } else {
+            set_sync_banner(msg, 4000000LL);
+        }
+    } else {
+        const char *msg = err_msg[0] ? err_msg : "Google Drive 同期失敗";
+        if (s_view == APP_VIEW_EDITOR) {
+            set_sync_banner("", 0);
+            editor_set_toast(&s_editor, msg, esp_timer_get_time(), 4000000LL);
+        } else {
+            set_sync_banner(msg, 4000000LL);
+        }
+    }
+    render_ui(true);
+}
+
 static void launch_setup_portal(void)
 {
     if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
@@ -702,6 +829,9 @@ static void handle_reader_kbd(const kbd_event_t *evt, bool *out_need_render, boo
             case 'l':
                 *out_need_render = true;
                 *out_force_full = true;
+                return;
+            case 'g':
+                run_gdrive_sync();
                 return;
             case '1': case '2': case '3': {
                 int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
@@ -835,6 +965,8 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
             handle_file_list_select(false);
         } else if (evt->key == KBD_KEY_CHAR && evt->ascii == 'r') {
             handle_file_list_select(true);
+        } else if (evt->key == KBD_KEY_CHAR && (evt->ascii == 'g' || evt->ascii == 'G')) {
+            run_gdrive_sync();
         } else if (evt->key == KBD_KEY_ESC) {
             s_view = APP_VIEW_EDITOR;
             *out_need_render = true;
@@ -880,6 +1012,9 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
             return;
         case EDITOR_ACTION_GEMINI_PARAGRAPH:
             run_gemini_conversion(false);
+            return;
+        case EDITOR_ACTION_DRIVE_SYNC:
+            run_gdrive_sync();
             return;
         case EDITOR_ACTION_WIFI_PORTAL:
             launch_setup_portal();
@@ -945,7 +1080,9 @@ static void handle_button_event(const input_event_t *evt)
             break;
 
         case INPUT_EVENT_ROTARY_UP_LONG:
-            if (s_view == APP_VIEW_READER) {
+            if (s_view == APP_VIEW_FILE_LIST) {
+                run_gdrive_sync();
+            } else if (s_view == APP_VIEW_READER) {
                 int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
                 s_reader_font_idx = (s_reader_font_idx + 1) % 3;
                 relayout_reader(pm);
@@ -1015,7 +1152,19 @@ static void handle_button_event(const input_event_t *evt)
 
 void app_main(void)
 {
-    ESP_LOGI(TAG, "=== ESPresso-Deck Phase 4 Boot ===");
+    ESP_LOGI(TAG, "=== ESPresso-Deck Phase 5 Boot ===");
+
+#if CONFIG_PM_ENABLE
+    esp_pm_config_t pm_cfg = {
+        .max_freq_mhz = 240,
+        .min_freq_mhz = 80,
+        .light_sleep_enable = false,
+    };
+    esp_err_t pm_err = esp_pm_configure(&pm_cfg);
+    if (pm_err != ESP_OK) {
+        ESP_LOGW(TAG, "DFS PM configure skipped: %s", esp_err_to_name(pm_err));
+    }
+#endif
 
     gpio_deep_sleep_hold_dis();
     rtc_gpio_hold_dis(GPIO_ROTARY_UP);

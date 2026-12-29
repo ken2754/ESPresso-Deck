@@ -151,6 +151,9 @@ editor_action_t editor_handle_key(editor_state_t *ed,
             case 'k':
                 flush_preedit_to_doc(ed, false);
                 return shift ? EDITOR_ACTION_GEMINI_PARAGRAPH : EDITOR_ACTION_GEMINI_MENU;
+            case 'g':
+                flush_preedit_to_doc(ed, false);
+                return EDITOR_ACTION_DRIVE_SYNC;
             case 'w':
                 if (shift) {
                     flush_preedit_to_doc(ed, false);

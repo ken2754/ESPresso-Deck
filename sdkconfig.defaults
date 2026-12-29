@@ -52,3 +52,7 @@ CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
 
 # HTTP Server request header length limit (for setup Web portal)
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048
+
+# Power management (Dynamic Frequency Scaling 240MHz <-> 80MHz during idle typing/reading)
+CONFIG_PM_ENABLE=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=n

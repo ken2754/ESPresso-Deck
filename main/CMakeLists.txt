@@ -18,6 +18,7 @@ idf_component_register(
         "google_auth.c"
         "google_client.c"
         "gemini_kanji.c"
+        "gdrive_sync.c"
     REQUIRES
         md4c
         bt

@@ -209,7 +209,7 @@ static esp_err_t portal_get_handler(httpd_req_t *req)
              "<label>Gemini API Key (%s)</label><input name='gemini_key' type='password' placeholder='Leave blank to keep'>"
              "<label>Gemini Model</label>"
              "<input name='gemini_model' value='%s' placeholder='gemini-3.8-flash / gemini-helium'>"
-             "<label>Google Drive Folder ID or Name</label><input name='gdrive_dir' value='%s' placeholder='Folder ID or folder name'>"
+             "<label>Google Drive Folder (ID / URL / Name)</label><input name='gdrive_dir' value='%s' placeholder='Folder ID, Drive URL, or folder name'>"
              "<label>Google OAuth token.json (%s)</label>"
              "<textarea name='g_token' rows='4' placeholder='Paste token.json from tools/generate_token.py (leave blank to keep)'></textarea>"
              "<label>Timezone</label><input name='tz' value='%s'>"
