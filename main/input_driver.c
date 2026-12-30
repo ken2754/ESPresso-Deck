@@ -9,6 +9,7 @@ static const char *TAG = "INPUT_DRIVER";
 
 #define BUTTON_DEBOUNCE_MS      40
 #define ROTARY_LONG_PRESS_MS    800
+#define BOOT_LONG_PRESS_MS      700
 #define PMIC_I2C_ADDR           0x34
 
 static QueueHandle_t s_event_queue = NULL;
@@ -21,6 +22,7 @@ static TickType_t s_pwr_press_tick = 0;
 static bool s_pwr_pressed = false;
 static TickType_t s_boot_press_tick = 0;
 static bool s_boot_is_pressed = false;
+static bool s_boot_long_emitted = false;
 static bool s_last_charging_state = false;
 
 static esp_err_t axp_read_reg(uint8_t reg, uint8_t *val)
@@ -123,17 +125,25 @@ static void input_polling_task(void *pvParameters)
             poll_rotary_button(&btns[i]);
         }
 
-        // BOOT button (GP0)
+        // BOOT button (GP0): short tap = full refresh / back, long hold (>=700ms) = submenu
         uint8_t cur_boot = (uint8_t)gpio_get_level(GPIO_BOOT_BUTTON);
         if (last_boot == 1 && cur_boot == 0) {
             s_boot_press_tick = xTaskGetTickCount();
             s_boot_is_pressed = true;
+            s_boot_long_emitted = false;
+        } else if (cur_boot == 0 && s_boot_is_pressed && !s_boot_long_emitted) {
+            uint32_t dur = (uint32_t)((xTaskGetTickCount() - s_boot_press_tick) * portTICK_PERIOD_MS);
+            if (dur >= BOOT_LONG_PRESS_MS) {
+                s_boot_long_emitted = true;
+                send_event(INPUT_EVENT_BOOT_LONG);
+            }
         } else if (last_boot == 0 && cur_boot == 1 && s_boot_is_pressed) {
             uint32_t dur = (uint32_t)((xTaskGetTickCount() - s_boot_press_tick) * portTICK_PERIOD_MS);
-            if (dur >= BUTTON_DEBOUNCE_MS) {
+            if (!s_boot_long_emitted && dur >= BUTTON_DEBOUNCE_MS) {
                 send_event(INPUT_EVENT_BOOT_TAP);
             }
             s_boot_is_pressed = false;
+            s_boot_long_emitted = false;
         }
         last_boot = cur_boot;
 

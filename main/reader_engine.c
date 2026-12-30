@@ -1043,13 +1043,26 @@ static void render_reader_status_bar(const reader_doc_t *rd,
     epd_gfx_draw_text(fb, right_edge, bar_y + 5, pg, f16, EPD_GFX_BLACK);
     right_edge -= 10;
 
+    bool kbd_connected = (ble_status != NULL &&
+                          strncmp(ble_status, "BLE:", 4) == 0 &&
+                          strcmp(ble_status, "BLE:--") != 0 &&
+                          strcmp(ble_status, "BLE:SCAN") != 0);
+
     static const int k_font_px[3] = { 16, 20, 24 };
     int fpx = (rd->body_font_idx >= 0 && rd->body_font_idx < 3) ? k_font_px[rd->body_font_idx] : 20;
     char linfo[64];
-    if (w >= 640) {
-        snprintf(linfo, sizeof(linfo), "%dpx  e:編集 m:MD/TXT ^G:同期 Esc:一覧", fpx);
+    if (kbd_connected) {
+        if (w >= 640) {
+            snprintf(linfo, sizeof(linfo), "%dpx  e:編集 m:MD/TXT ^G:同期 Esc:一覧", fpx);
+        } else {
+            snprintf(linfo, sizeof(linfo), "%dpx  e:編集 m:切替", fpx);
+        }
     } else {
-        snprintf(linfo, sizeof(linfo), "%dpx  e:編集 m:切替", fpx);
+        if (w >= 640) {
+            snprintf(linfo, sizeof(linfo), "%dpx  押:一覧  BOOT長:メニュー", fpx);
+        } else {
+            snprintf(linfo, sizeof(linfo), "%dpx  BOOT長:メニュー", fpx);
+        }
     }
     int left_x = 8 + pw + 8;
     if (right_edge - left_x > 20) {

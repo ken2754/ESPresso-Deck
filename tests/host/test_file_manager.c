@@ -11,6 +11,7 @@
 #include "epd_jp_font.h"
 #include "reader_engine.h"
 #include "sd_storage.h"
+#include "submenu_model.h"
 #include "wifi_manager.h"
 
 static uint8_t *load_file(const char *path, size_t *out_sz)
@@ -317,6 +318,92 @@ static void test_wifi_strongest_ap_selection(void)
     printf("[PASS] Wi-Fi 5-AP strongest-RSSI & best-BSSID selection\n");
 }
 
+static bool submenu_has_action(const submenu_item_t *items, size_t n, submenu_action_t act)
+{
+    for (size_t i = 0; i < n; i++) {
+        if (items[i].action == act) return true;
+    }
+    return false;
+}
+
+static void test_submenu_ble_filtering(void)
+{
+    submenu_item_t items[SUBMENU_MAX_ITEMS];
+
+    /* 1. File List + BLE OFF + Document selected: move/read/sync/portal allowed, NO edit/rename/new */
+    submenu_ctx_t ctx = {
+        .view = SUBMENU_VIEW_FILE_LIST,
+        .ble_connected = false,
+        .sd_mounted = true,
+        .in_subfolder = true,
+        .can_create_dir = true,
+        .has_selection = true,
+        .sel_is_dir = false,
+        .sel_dir_is_empty = false,
+    };
+    size_t n = submenu_build(&ctx, items, SUBMENU_MAX_ITEMS);
+    assert(submenu_has_action(items, n, SUB_ACT_OPEN_READER));
+    assert(submenu_has_action(items, n, SUB_ACT_MOVE_FILE));
+    assert(submenu_has_action(items, n, SUB_ACT_PARENT_DIR));
+    assert(submenu_has_action(items, n, SUB_ACT_DRIVE_SYNC));
+    assert(submenu_has_action(items, n, SUB_ACT_TOGGLE_ROTATION));
+    assert(submenu_has_action(items, n, SUB_ACT_BLE_SCAN));
+    assert(submenu_has_action(items, n, SUB_ACT_WIFI_PORTAL));
+    assert(submenu_has_action(items, n, SUB_ACT_SLEEP));
+    assert(!submenu_has_action(items, n, SUB_ACT_OPEN_EDITOR));
+    assert(!submenu_has_action(items, n, SUB_ACT_RENAME_ENTRY));
+    assert(!submenu_has_action(items, n, SUB_ACT_NEW_DIR));
+    assert(!submenu_has_action(items, n, SUB_ACT_NEW_NOTE));
+    assert(!submenu_has_action(items, n, SUB_ACT_GOTO_EDITOR));
+
+    /* 2. File List + BLE OFF + Empty dir selected -> delete empty dir available, NO rename/new */
+    ctx.sel_is_dir = true;
+    ctx.sel_dir_is_empty = true;
+    n = submenu_build(&ctx, items, SUBMENU_MAX_ITEMS);
+    assert(submenu_has_action(items, n, SUB_ACT_ENTER_DIR));
+    assert(submenu_has_action(items, n, SUB_ACT_DELETE_EMPTY_DIR));
+    assert(!submenu_has_action(items, n, SUB_ACT_RENAME_ENTRY));
+    assert(!submenu_has_action(items, n, SUB_ACT_NEW_DIR));
+
+    /* 3. Non-empty dir -> NO delete empty dir */
+    ctx.sel_dir_is_empty = false;
+    n = submenu_build(&ctx, items, SUBMENU_MAX_ITEMS);
+    assert(!submenu_has_action(items, n, SUB_ACT_DELETE_EMPTY_DIR));
+
+    /* 4. File List + BLE ON + Doc selected -> edit/rename/new folder/new note available */
+    ctx.ble_connected = true;
+    ctx.sel_is_dir = false;
+    n = submenu_build(&ctx, items, SUBMENU_MAX_ITEMS);
+    assert(submenu_has_action(items, n, SUB_ACT_OPEN_EDITOR));
+    assert(submenu_has_action(items, n, SUB_ACT_RENAME_ENTRY));
+    assert(submenu_has_action(items, n, SUB_ACT_NEW_DIR));
+    assert(submenu_has_action(items, n, SUB_ACT_NEW_NOTE));
+
+    /* 5. At max depth 4 (can_create_dir == false) -> NO new folder even with BLE ON */
+    ctx.can_create_dir = false;
+    n = submenu_build(&ctx, items, SUBMENU_MAX_ITEMS);
+    assert(!submenu_has_action(items, n, SUB_ACT_NEW_DIR));
+
+    /* 6. Reader + BLE OFF -> NO edit mode switch; BLE ON -> HAS edit mode switch */
+    submenu_ctx_t rctx = {
+        .view = SUBMENU_VIEW_READER,
+        .ble_connected = false,
+        .sd_mounted = true,
+    };
+    n = submenu_build(&rctx, items, SUBMENU_MAX_ITEMS);
+    assert(submenu_has_action(items, n, SUB_ACT_GOTO_FILE_LIST));
+    assert(submenu_has_action(items, n, SUB_ACT_READER_TOGGLE_MD));
+    assert(submenu_has_action(items, n, SUB_ACT_CYCLE_FONT));
+    assert(submenu_has_action(items, n, SUB_ACT_DRIVE_SYNC));
+    assert(!submenu_has_action(items, n, SUB_ACT_GOTO_EDITOR));
+
+    rctx.ble_connected = true;
+    n = submenu_build(&rctx, items, SUBMENU_MAX_ITEMS);
+    assert(submenu_has_action(items, n, SUB_ACT_GOTO_EDITOR));
+
+    printf("[PASS] Context submenu & BLE-disconnected filtering\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *font_path = (argc > 1) ? argv[1] : "main/jp_fonts.bin";
@@ -330,6 +417,7 @@ int main(int argc, char **argv)
     test_posix_folder_and_file_ops();
     test_top_status_and_portrait_landscape_renders();
     test_wifi_strongest_ap_selection();
+    test_submenu_ble_filtering();
 
     epd_jp_font_deinit();
     free(fbuf);

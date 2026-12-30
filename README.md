@@ -64,8 +64,11 @@ Waveshare **ESP32-S3-ePaper-3.97**（800×480 SSD1677 / 16MB Flash / 8MB Octal P
 | `d` | 選択中フォルダの削除（**中身が空の場合のみ有効**） |
 | `g` (`Ctrl+G`) / ロータリー `UP` 長押し | Google Drive 双方向同期 |
 | `Ctrl+R` / `Ctrl+L` | 横↔縦回転 / Full Refresh |
+| `BOOT` 短押し / 長押し | 手動 Full Refresh（モーダル表示中は閉じる） / **コンテキストサブメニュー表示** |
 | ロータリー `PUSH` 長押し | BLE キーボードスキャン開始 |
-| `Esc` | 直前のエディタへ戻る |
+| `Esc` | 直前のエディタへ戻る（BLE 未接続時はリーダーへ） |
+
+> **BLE キーボード未接続時**: `[+] 新規ノート作成`・編集モード遷移・文書/フォルダ名変更・新規フォルダ作成などキーボード必須の項目と表示は自動的に非表示・無効化され、`BOOT` 長押しサブメニュー＋ロータリー操作のみで閲覧・フォルダ移動・空フォルダ削除・Google Drive 同期・画面回転・BLE 再スキャン・設定ポータル起動まで完結します。
 
 ### テキスト / Markdown リーダー
 | 操作（キーボード / ロータリー） | 動作 |
@@ -76,7 +79,8 @@ Waveshare **ESP32-S3-ePaper-3.97**（800×480 SSD1677 / 16MB Flash / 8MB Octal P
 | `1` `2` `3` / ロータリー `UP` 長押し | フォントサイズ切替 |
 | `r` (`Ctrl+R`) / ロータリー `PUSH` 長押し | 横↔縦回転 |
 | `Ctrl+G` | Google Drive 双方向同期 |
-| `e` (`Ctrl+M`) | エディタへ戻る |
+| `e` (`Ctrl+M`) | エディタへ戻る（BLE キーボード接続時のみ有効） |
+| `BOOT` 短押し / 長押し | 手動 Full Refresh（モーダル表示中は閉じる） / **コンテキストサブメニュー表示** |
 | `Esc` (`Ctrl+O`) / ロータリー `PUSH` | しおり保存してノート一覧へ |
 
 ## クイックスタート
@@ -111,7 +115,7 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 ### 4. ホスト側ユニットテスト
 
-フォントキャッシュ・ZMK NKRO パーサ・ローマ字エンジン・Gap Buffer・Markdown リーダー・Gemini 漢字変換・Google Drive 3-Way 同期・ファイル管理＆縦横レイアウトを PC 上で一括検証できます（Phase 4・5 テストは `libcjson-dev` が必要です）：
+フォントキャッシュ・ZMK NKRO パーサ・ローマ字エンジン・Gap Buffer・Markdown リーダー・Gemini 漢字変換・Google Drive 3-Way 同期・ファイル管理＆縦横レイアウト・サブメニューを PC 上で一括検証できます（Phase 4・5 テストは `libcjson-dev` が必要です）：
 
 ```bash
 mkdir -p tests/host/build
@@ -147,9 +151,9 @@ gcc -O2 -Wall -Wextra -Werror -DEPDF_HOST_TEST -DDECK_HOST_TEST -Imain -I/usr/in
 
 gcc -O2 -Wall -Wextra -Werror -DEPDF_HOST_TEST -DDECK_HOST_TEST -DMD4C_USE_UTF8 \
     -Imain -Icomponents/md4c \
-    tests/host/test_file_manager.c main/sd_storage.c main/wifi_manager.c main/editor_ui.c main/doc_buffer.c \
-    main/jp_input.c main/reader_engine.c components/md4c/md4c.c \
-    main/epd_jp_font.c main/epd_gfx.c \
+    tests/host/test_file_manager.c main/sd_storage.c main/wifi_manager.c main/submenu_model.c \
+    main/editor_ui.c main/doc_buffer.c main/jp_input.c main/reader_engine.c \
+    components/md4c/md4c.c main/epd_jp_font.c main/epd_gfx.c \
     -o tests/host/build/test_file_manager
 ./tests/host/build/test_file_manager main/jp_fonts.bin
 ```
