@@ -384,7 +384,7 @@ static void test_submenu_ble_filtering(void)
     n = submenu_build(&ctx, items, SUBMENU_MAX_ITEMS);
     assert(!submenu_has_action(items, n, SUB_ACT_NEW_DIR));
 
-    /* 6. Reader + BLE OFF -> NO edit mode switch or search; BLE ON -> HAS edit mode switch & search */
+    /* 6. Reader + BLE OFF -> HAS Gemini conversion, NO edit/search; BLE ON -> HAS edit & search */
     submenu_ctx_t rctx = {
         .view = SUBMENU_VIEW_READER,
         .ble_connected = false,
@@ -392,6 +392,7 @@ static void test_submenu_ble_filtering(void)
     };
     n = submenu_build(&rctx, items, SUBMENU_MAX_ITEMS);
     assert(submenu_has_action(items, n, SUB_ACT_GOTO_FILE_LIST));
+    assert(submenu_has_action(items, n, SUB_ACT_GEMINI_ALL));
     assert(submenu_has_action(items, n, SUB_ACT_READER_TOGGLE_MD));
     assert(submenu_has_action(items, n, SUB_ACT_CYCLE_FONT));
     assert(submenu_has_action(items, n, SUB_ACT_DRIVE_SYNC));
@@ -402,6 +403,14 @@ static void test_submenu_ble_filtering(void)
     n = submenu_build(&rctx, items, SUBMENU_MAX_ITEMS);
     assert(submenu_has_action(items, n, SUB_ACT_GOTO_EDITOR));
     assert(submenu_has_action(items, n, SUB_ACT_SEARCH_DOC));
+    assert(submenu_has_action(items, n, SUB_ACT_GEMINI_ALL));
+
+    /* Reader viewing a trashed file -> NO Gemini conversion, NO edit, NO sync */
+    rctx.in_trash = true;
+    n = submenu_build(&rctx, items, SUBMENU_MAX_ITEMS);
+    assert(!submenu_has_action(items, n, SUB_ACT_GEMINI_ALL));
+    assert(!submenu_has_action(items, n, SUB_ACT_GOTO_EDITOR));
+    assert(!submenu_has_action(items, n, SUB_ACT_DRIVE_SYNC));
 
     /* 7. File List: Trash & Delete File available even with BLE OFF; Global Search only with BLE ON */
     ctx.ble_connected = false;

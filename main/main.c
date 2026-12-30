@@ -1060,13 +1060,13 @@ static void render_ui(bool force_full)
             char hdr[96];
             snprintf(hdr, sizeof(hdr), "Gemini 漢字変換 (%s)", mdl);
             render_overlay_banner(hdr, "[1] 現在段落のみ変換   [2] ファイル全体を一括変換   [Esc] キャンセル");
-        } else if (s_overlay == OVERLAY_GEMINI_CONFIRM) {
-            render_overlay_banner("Gemini 漢字変換が完了しました",
-                                  "[Enter] 確定して保存   [Esc] 変換前に戻す (.history にも退避済)");
         }
     }
 
-    if (s_overlay == OVERLAY_SEARCH_INPUT) {
+    if (s_overlay == OVERLAY_GEMINI_CONFIRM) {
+        render_overlay_banner("Gemini 漢字変換が完了しました",
+                              "[Enter/押] 確定して保存   [Esc/BOOT] 変換前に戻す (.history退避済)");
+    } else if (s_overlay == OVERLAY_SEARCH_INPUT) {
         render_search_input_modal();
     } else if (s_overlay == OVERLAY_SEARCH_RESULTS) {
         render_search_results_modal();
@@ -1124,12 +1124,45 @@ static void run_on_net_worker(void (*fn)(void *), void *arg)
 
 /* ---------- Gemini Kanji Conversion (On-Demand Wi-Fi) ---------- */
 
+static void gemini_status_notify(const char *msg, int64_t duration_us)
+{
+    if (s_view == APP_VIEW_EDITOR) {
+        editor_set_toast(&s_editor, msg, esp_timer_get_time(), duration_us);
+    } else {
+        show_banner("Gemini 漢字変換", msg, duration_us);
+    }
+}
+
+static void confirm_gemini_conversion(void)
+{
+    clear_kanji_rollback();
+    save_current_document(s_view == APP_VIEW_EDITOR);
+    if (s_view == APP_VIEW_READER) {
+        show_banner("Gemini 漢字変換", "変換を確定して保存しました", 2200000LL);
+    }
+}
+
+static void rollback_gemini_conversion(void)
+{
+    if (s_kanji_rollback_buf) {
+        doc_buf_load(&s_editor.doc, s_kanji_rollback_buf, s_kanji_rollback_len);
+        doc_buf_move_to(&s_editor.doc, s_kanji_rollback_cursor);
+        s_editor.doc.dirty = (s_view == APP_VIEW_EDITOR);
+        if (s_view == APP_VIEW_READER) {
+            int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
+            relayout_reader(pm);
+        }
+    }
+    clear_kanji_rollback();
+    gemini_status_notify("変換を取り消しました", 2200000LL);
+}
+
 static void gemini_progress_cb(int cur, int total, void *ctx)
 {
     (void)ctx;
     char msg[64];
     snprintf(msg, sizeof(msg), "Gemini 漢字変換中 (%d/%d)...", cur, total);
-    editor_set_toast(&s_editor, msg, esp_timer_get_time(), 60000000LL);
+    gemini_status_notify(msg, 60000000LL);
     render_ui(false);
 }
 
@@ -1143,7 +1176,7 @@ static void run_gemini_conversion_impl(void *arg)
     char *orig_all = doc_buf_extract_all(&s_editor.doc, &orig_len);
     if (!orig_all || orig_len == 0) {
         free(orig_all);
-        editor_set_toast(&s_editor, "変換対象のテキストがありません", esp_timer_get_time(), 2500000LL);
+        gemini_status_notify("変換対象のテキストがありません", 2500000LL);
         render_ui(false);
         return;
     }
@@ -1154,7 +1187,7 @@ static void run_gemini_conversion_impl(void *arg)
         gemini_kanji_find_paragraph_bounds(orig_all, orig_len, orig_cursor, &target_start, &target_end);
         if (target_end <= target_start) {
             free(orig_all);
-            editor_set_toast(&s_editor, "現在の段落は空です", esp_timer_get_time(), 2500000LL);
+            gemini_status_notify("現在の段落は空です", 2500000LL);
             render_ui(false);
             return;
         }
@@ -1164,13 +1197,13 @@ static void run_gemini_conversion_impl(void *arg)
     save_history_backup(orig_all, orig_len);
 
     /* 2. On-demand Wi-Fi connection */
-    editor_set_toast(&s_editor, "Wi-Fi 接続中...", esp_timer_get_time(), 30000000LL);
+    gemini_status_notify("Wi-Fi 接続中...", 30000000LL);
     render_ui(false);
 
     esp_err_t werr = wifi_manager_connect(10000);
     if (werr != ESP_OK) {
         free(orig_all);
-        editor_set_toast(&s_editor, "Wi-Fi 接続失敗 (設定ポータルを確認)", esp_timer_get_time(), 3500000LL);
+        gemini_status_notify("Wi-Fi 接続失敗 (設定ポータルを確認)", 3500000LL);
         render_ui(false);
         return;
     }
@@ -1206,7 +1239,7 @@ static void run_gemini_conversion_impl(void *arg)
     if (cerr != ESP_OK || !converted) {
         free(converted);
         free(orig_all);
-        editor_set_toast(&s_editor, err_msg[0] ? err_msg : "Gemini 変換失敗", esp_timer_get_time(), 4000000LL);
+        gemini_status_notify(err_msg[0] ? err_msg : "Gemini 変換失敗", 4000000LL);
         render_ui(false);
         return;
     }
@@ -1217,7 +1250,7 @@ static void run_gemini_conversion_impl(void *arg)
     if (!new_doc) {
         free(converted);
         free(orig_all);
-        editor_set_toast(&s_editor, "メモリ不足", esp_timer_get_time(), 3000000LL);
+        gemini_status_notify("メモリ不足", 3000000LL);
         render_ui(false);
         return;
     }
@@ -1228,7 +1261,7 @@ static void run_gemini_conversion_impl(void *arg)
     new_doc[new_len] = '\0';
     free(converted);
 
-    /* Keep original document in PSRAM for instant Esc rollback */
+    /* Keep original document in PSRAM for instant Esc/BOOT rollback */
     s_kanji_rollback_buf = orig_all;
     s_kanji_rollback_len = orig_len;
     s_kanji_rollback_cursor = orig_cursor;
@@ -1238,8 +1271,14 @@ static void run_gemini_conversion_impl(void *arg)
     s_editor.doc.dirty = true;
     free(new_doc);
 
+    if (s_view == APP_VIEW_READER) {
+        int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
+        relayout_reader(pm);
+    }
+
     s_overlay = OVERLAY_GEMINI_CONFIRM;
     editor_set_toast(&s_editor, "", 0, 0);
+    show_banner("", "", 0);
     render_ui(false);
 }
 
@@ -2264,7 +2303,7 @@ static void execute_submenu_action(void)
             }
             break;
         case SUB_ACT_GEMINI_ALL:
-            if (has_kbd() && s_view == APP_VIEW_EDITOR) {
+            if (!s_in_trash_view && (s_view == APP_VIEW_EDITOR || s_view == APP_VIEW_READER)) {
                 run_gemini_conversion(true);
                 return;
             }
@@ -2381,6 +2420,9 @@ static void handle_reader_kbd(const kbd_event_t *evt, bool *out_need_render, boo
                 else open_search_input_modal(false);
                 *out_need_render = true;
                 return;
+            case 'k':
+                if (!s_in_trash_view) run_gemini_conversion(true);
+                return;
             case 'r': {
                 int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
                 epd_rotation_t cur = epd_gfx_get_rotation();
@@ -2492,8 +2534,8 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
     if (evt->key == KBD_EVT_DISCONNECTED) {
         /* Keyboard disconnected: auto-exit Editor into Reader and close text-entry modals */
         if (s_overlay == OVERLAY_NAME_INPUT || s_overlay == OVERLAY_SEARCH_INPUT ||
-            s_overlay == OVERLAY_GEMINI_MENU || s_overlay == OVERLAY_GEMINI_CONFIRM ||
-            s_overlay == OVERLAY_SUBMENU) {
+            s_overlay == OVERLAY_GEMINI_MENU || s_overlay == OVERLAY_SUBMENU ||
+            (s_overlay == OVERLAY_GEMINI_CONFIRM && s_view == APP_VIEW_EDITOR)) {
             clear_kanji_rollback();
             s_overlay = OVERLAY_NONE;
         }
@@ -2765,23 +2807,31 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
         bool is_ctrl_z = ((evt->modifiers & KBD_MOD_CTRL) != 0 && evt->key == KBD_KEY_CHAR &&
                           (evt->ascii == 'z' || evt->ascii == 'Z'));
         if (evt->key == KBD_KEY_ESC || is_ctrl_z) {
-            if (s_kanji_rollback_buf) {
-                doc_buf_load(&s_editor.doc, s_kanji_rollback_buf, s_kanji_rollback_len);
-                doc_buf_move_to(&s_editor.doc, s_kanji_rollback_cursor);
-                s_editor.doc.dirty = true;
-            }
-            clear_kanji_rollback();
-            editor_set_toast(&s_editor, "変換を取り消しました", esp_timer_get_time(), 2200000LL);
+            rollback_gemini_conversion();
             *out_need_render = true;
             return;
         }
         if (evt->key == KBD_KEY_ENTER) {
-            clear_kanji_rollback();
-            save_current_document(true);
+            confirm_gemini_conversion();
             *out_need_render = true;
             return;
         }
-        /* Any other key implicitly confirms conversion and continues normal editing */
+        /* In Reader view, allow flipping pages while previewing the converted Kanji result */
+        if (s_view == APP_VIEW_READER) {
+            size_t pages = reader_doc_page_count(&s_reader);
+            if (evt->key == KBD_KEY_RIGHT || evt->key == KBD_KEY_DOWN || evt->key == KBD_KEY_PAGE_DOWN ||
+                (evt->key == KBD_KEY_CHAR && (evt->ascii == ' ' || evt->ascii == 'j'))) {
+                if (s_reader_page + 1 < pages) { s_reader_page++; *out_need_render = true; }
+                return;
+            }
+            if (evt->key == KBD_KEY_LEFT || evt->key == KBD_KEY_UP || evt->key == KBD_KEY_PAGE_UP ||
+                evt->key == KBD_KEY_BACKSPACE || (evt->key == KBD_KEY_CHAR && evt->ascii == 'k')) {
+                if (s_reader_page > 0) { s_reader_page--; *out_need_render = true; }
+                return;
+            }
+            return;
+        }
+        /* Any other key in Editor implicitly confirms conversion and continues normal editing */
         clear_kanji_rollback();
     }
 
@@ -3010,7 +3060,8 @@ static void handle_button_event(const input_event_t *evt)
                     s_file_cursor = (s_file_cursor + total - 1) % total;
                     render_ui(false);
                 }
-            } else if (s_view == APP_VIEW_READER && s_overlay == OVERLAY_NONE) {
+            } else if (s_view == APP_VIEW_READER &&
+                       (s_overlay == OVERLAY_NONE || s_overlay == OVERLAY_GEMINI_CONFIRM)) {
                 if (s_reader_page > 0) { s_reader_page--; render_ui(false); }
             } else if (s_view == APP_VIEW_EDITOR && s_overlay == OVERLAY_NONE) {
                 editor_move_visual_lines(&s_editor, -4, false);
@@ -3043,7 +3094,8 @@ static void handle_button_event(const input_event_t *evt)
                     s_file_cursor = (s_file_cursor + 1) % total;
                     render_ui(false);
                 }
-            } else if (s_view == APP_VIEW_READER && s_overlay == OVERLAY_NONE) {
+            } else if (s_view == APP_VIEW_READER &&
+                       (s_overlay == OVERLAY_NONE || s_overlay == OVERLAY_GEMINI_CONFIRM)) {
                 if (s_reader_page + 1 < reader_doc_page_count(&s_reader)) { s_reader_page++; render_ui(false); }
             } else if (s_view == APP_VIEW_EDITOR && s_overlay == OVERLAY_NONE) {
                 editor_move_visual_lines(&s_editor, +4, false);
@@ -3076,6 +3128,9 @@ static void handle_button_event(const input_event_t *evt)
         case INPUT_EVENT_ROTARY_PUSH_TAP:
             if (s_overlay == OVERLAY_SUBMENU) {
                 execute_submenu_action();
+            } else if (s_overlay == OVERLAY_GEMINI_CONFIRM) {
+                confirm_gemini_conversion();
+                render_ui(false);
             } else if (s_overlay == OVERLAY_SEARCH_RESULTS) {
                 if (s_search_hit_count > 0) {
                     open_search_hit(&s_search_hits[s_search_hit_cursor], false);
@@ -3115,6 +3170,11 @@ static void handle_button_event(const input_event_t *evt)
             break;
 
         case INPUT_EVENT_ROTARY_PUSH_LONG:
+            if (s_overlay == OVERLAY_GEMINI_CONFIRM) {
+                rollback_gemini_conversion();
+                render_ui(false);
+                break;
+            }
             if (s_overlay != OVERLAY_NONE) {
                 s_overlay = OVERLAY_NONE;
                 render_ui(false);
@@ -3137,7 +3197,10 @@ static void handle_button_event(const input_event_t *evt)
             break;
 
         case INPUT_EVENT_BOOT_TAP:
-            if (s_overlay != OVERLAY_NONE) {
+            if (s_overlay == OVERLAY_GEMINI_CONFIRM) {
+                rollback_gemini_conversion();
+                render_ui(false);
+            } else if (s_overlay != OVERLAY_NONE) {
                 s_overlay = OVERLAY_NONE;
                 render_ui(false);
             } else {

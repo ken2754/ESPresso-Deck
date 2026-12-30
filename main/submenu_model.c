@@ -86,6 +86,9 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
         if (ctx->ble_connected) {
             push_item(out_items, max_items, &n, SUB_ACT_SEARCH_DOC, "ドキュメント内検索");
         }
+        if (!ctx->in_trash) {
+            push_item(out_items, max_items, &n, SUB_ACT_GEMINI_ALL, "Gemini 漢字変換 (全文)");
+        }
         push_item(out_items, max_items, &n, SUB_ACT_READER_TOGGLE_MD, "表示切替 (MD ↔ TXT)");
         push_item(out_items, max_items, &n, SUB_ACT_CYCLE_FONT, "文字サイズ切替 (16/20/24px)");
         if (ctx->sd_mounted && !ctx->in_trash) {
