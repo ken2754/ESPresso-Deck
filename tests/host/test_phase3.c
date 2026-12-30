@@ -122,6 +122,7 @@ static void test_markdown_rendering_and_pagination(void)
     /* Verify structural elements exist */
     bool saw_h1 = false, saw_h2 = false, saw_h3 = false;
     bool saw_code = false, saw_hr = false, saw_quote = false;
+    int task_checked_cnt = 0, task_unchecked_cnt = 0;
     for (size_t i = 0; i < rd.line_count; i++) {
         if (rd.lines[i].heading_level == 1) saw_h1 = true;
         if (rd.lines[i].heading_level == 2) saw_h2 = true;
@@ -129,10 +130,17 @@ static void test_markdown_rendering_and_pagination(void)
         if (rd.lines[i].kind == READER_LINE_CODE) saw_code = true;
         if (rd.lines[i].kind == READER_LINE_HR) saw_hr = true;
         if (rd.lines[i].quote_depth > 0) saw_quote = true;
+        if (rd.lines[i].flags & READER_LINE_FLAG_TASK_ITEM) {
+            if (rd.lines[i].flags & READER_LINE_FLAG_TASK_CHECKED) task_checked_cnt++;
+            else task_unchecked_cnt++;
+        }
     }
     assert(saw_h1 && saw_h2 && saw_h3 && saw_code && saw_hr && saw_quote);
-    assert(strstr(rd.text_pool, "☑") != NULL);
-    assert(strstr(rd.text_pool, "☐") != NULL);
+    assert(task_checked_cnt == 2);
+    assert(task_unchecked_cnt == 1);
+    /* Ensure missing Unicode ballot box glyphs are NOT emitted into text_pool */
+    assert(strstr(rd.text_pool, "☑") == NULL);
+    assert(strstr(rd.text_pool, "☐") == NULL);
     assert(strstr(rd.text_pool, "[IMG: ") != NULL);
 
     /* Render every landscape page */
@@ -168,6 +176,95 @@ static void test_markdown_rendering_and_pagination(void)
     free(fb);
 }
 
+static size_t count_black_in_rect(const uint8_t *fb, int x, int y, int w, int h)
+{
+    size_t cnt = 0;
+    for (int py = y; py < y + h; py++) {
+        for (int px = x; px < x + w; px++) {
+            if (epd_gfx_get_pixel(fb, px, py) == EPD_GFX_BLACK) cnt++;
+        }
+    }
+    return cnt;
+}
+
+static void test_task_checkbox_vector_and_toggle(void)
+{
+    epd_gfx_set_rotation(EPD_ROT_LANDSCAPE_90);
+    uint8_t *fb_unchecked = (uint8_t *)malloc(EPD_GFX_FB_SIZE);
+    uint8_t *fb_checked = (uint8_t *)malloc(EPD_GFX_FB_SIZE);
+    uint8_t *fb_focused = (uint8_t *)malloc(EPD_GFX_FB_SIZE);
+    assert(fb_unchecked && fb_checked && fb_focused);
+
+    /* Compare identical text with [ ] vs [x] to verify vector checkbox renders distinctly */
+    char md_buf[256];
+    strcpy(md_buf, "- [ ] 買い物リストを確認する\n- [X] 電源設定を見直す\n- [ ]\n");
+
+    reader_doc_t rd;
+    reader_doc_init(&rd);
+    assert(reader_doc_layout(&rd, md_buf, strlen(md_buf), true, 1));
+    assert(reader_doc_page_task_count(&rd, 0) == 3);
+
+    int l0 = reader_doc_page_task_line(&rd, 0, 0);
+    int l1 = reader_doc_page_task_line(&rd, 0, 1);
+    int l2 = reader_doc_page_task_line(&rd, 0, 2);
+    assert(l0 >= 0 && l1 > l0 && l2 > l1);
+    assert(reader_doc_page_task_line(&rd, 0, 3) == -1);
+    assert(!(rd.lines[l0].flags & READER_LINE_FLAG_TASK_CHECKED));
+    assert((rd.lines[l1].flags & READER_LINE_FLAG_TASK_CHECKED) != 0);
+    assert(!(rd.lines[l2].flags & READER_LINE_FLAG_TASK_CHECKED));
+
+    /* Render before toggle */
+    reader_doc_render_page_ex(&rd, 0, -1, fb_unchecked, "todo.md", "BLE:--", 90, false);
+
+    /* Toggle task 0: [ ] -> [x] */
+    bool now_checked = false;
+    assert(reader_doc_toggle_task_in_markdown(md_buf, strlen(md_buf),
+                                              rd.lines[l0].task_mark_offset, &now_checked));
+    assert(now_checked == true);
+    assert(strncmp(md_buf, "- [x] 買い物リストを確認する\n", strlen("- [x] 買い物リストを確認する\n")) == 0);
+
+    /* Update line flag in-place and re-render */
+    rd.lines[l0].flags |= READER_LINE_FLAG_TASK_CHECKED;
+    reader_doc_render_page_ex(&rd, 0, -1, fb_checked, "todo.md", "BLE:--", 90, false);
+
+    /* Checked box must draw checkmark pixels inside the checkbox slot (more black pixels than empty box) */
+    size_t blk_unchecked = count_black_in_rect(fb_unchecked, 16, 32, 32, 40);
+    size_t blk_checked = count_black_in_rect(fb_checked, 16, 32, 32, 40);
+    assert(blk_unchecked > 40); /* 2px border present */
+    assert(blk_checked > blk_unchecked + 15); /* checkmark strokes distinctly present */
+
+    /* Focused render draws inverted highlight pill behind task 0 */
+    reader_doc_render_page_ex(&rd, 0, l0, fb_focused, "todo.md", "BLE:--", 90, false);
+    size_t blk_focused = count_black_pixels(fb_focused);
+    assert(blk_focused > count_black_pixels(fb_checked) + 5000);
+
+    /* Toggle task 1: [X] -> [ ] and task 2 (empty text): [ ] -> [x] */
+    assert(reader_doc_toggle_task_in_markdown(md_buf, strlen(md_buf),
+                                              rd.lines[l1].task_mark_offset, &now_checked));
+    assert(now_checked == false);
+    assert(reader_doc_toggle_task_in_markdown(md_buf, strlen(md_buf),
+                                              rd.lines[l2].task_mark_offset, &now_checked));
+    assert(now_checked == true);
+    assert(strcmp(md_buf, "- [x] 買い物リストを確認する\n- [ ] 電源設定を見直す\n- [x]\n") == 0);
+
+    /* Toggle task 0 back: [x] -> [ ] */
+    assert(reader_doc_toggle_task_in_markdown(md_buf, strlen(md_buf),
+                                              rd.lines[l0].task_mark_offset, &now_checked));
+    assert(now_checked == false);
+    assert(strcmp(md_buf, "- [ ] 買い物リストを確認する\n- [ ] 電源設定を見直す\n- [x]\n") == 0);
+
+    /* Reject out-of-bounds or non-bracket offsets safely */
+    assert(!reader_doc_toggle_task_in_markdown(md_buf, strlen(md_buf), 0, &now_checked));
+    assert(!reader_doc_toggle_task_in_markdown(md_buf, strlen(md_buf), 1, &now_checked));
+    assert(!reader_doc_toggle_task_in_markdown(md_buf, strlen(md_buf), 999, &now_checked));
+
+    reader_doc_free(&rd);
+    free(fb_unchecked);
+    free(fb_checked);
+    free(fb_focused);
+    printf("[PASS] Vector 1bpp checkboxes ([ ] vs [x]), focus highlight & interactive toggle\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *font_path = (argc > 1) ? argv[1] : "main/jp_fonts.bin";
@@ -178,6 +275,7 @@ int main(int argc, char **argv)
 
     test_kinsoku_rules();
     test_markdown_rendering_and_pagination();
+    test_task_checkbox_vector_and_toggle();
 
     epd_jp_font_deinit();
     free(fbuf);

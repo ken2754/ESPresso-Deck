@@ -101,6 +101,7 @@ static reader_doc_t s_reader;
 static size_t s_reader_page = 0;
 static int s_reader_font_idx = 1;
 static bool s_reader_raw_mode = false;
+static int s_reader_task_cursor = -1; /* -1 = page-level; 0..N-1 = focused checkbox on current page */
 
 static app_view_t s_view = APP_VIEW_FILE_LIST;
 static app_overlay_t s_overlay = OVERLAY_NONE;
@@ -322,6 +323,7 @@ static void relayout_reader(int restore_permille)
     reader_doc_layout(&s_reader, all ? all : "", len, use_md, s_reader_font_idx);
     free(all);
     s_reader_page = reader_doc_page_for_permille(&s_reader, restore_permille);
+    s_reader_task_cursor = -1;
 }
 
 static void enter_reader_view(bool load_saved_bookmark)
@@ -374,6 +376,99 @@ static void show_banner(const char *title, const char *msg, int64_t duration_us)
         s_sync_banner[0] = '\0';
         s_sync_banner_until_us = 0;
     }
+}
+
+static int reader_focused_task_line(void)
+{
+    if (s_in_trash_view || s_overlay != OVERLAY_NONE || s_reader_task_cursor < 0) {
+        return -1;
+    }
+    return reader_doc_page_task_line(&s_reader, s_reader_page, s_reader_task_cursor);
+}
+
+static bool reader_step_next(void)
+{
+    size_t pages = reader_doc_page_count(&s_reader);
+    if (!s_in_trash_view && s_overlay == OVERLAY_NONE) {
+        size_t n = reader_doc_page_task_count(&s_reader, s_reader_page);
+        if (n > 0) {
+            if (s_reader_task_cursor < (int)n - 1) {
+                s_reader_task_cursor++;
+                return true;
+            }
+            if (s_reader_page + 1 < pages) {
+                s_reader_page++;
+                s_reader_task_cursor = -1;
+                return true;
+            }
+            /* On last page after last checkbox: return to page-level (-1) so push can exit */
+            if (s_reader_task_cursor >= 0) {
+                s_reader_task_cursor = -1;
+                return true;
+            }
+            return false;
+        }
+    }
+    if (s_reader_page + 1 < pages) {
+        s_reader_page++;
+        s_reader_task_cursor = -1;
+        return true;
+    }
+    return false;
+}
+
+static bool reader_step_prev(void)
+{
+    if (!s_in_trash_view && s_overlay == OVERLAY_NONE) {
+        if (s_reader_task_cursor > 0) {
+            s_reader_task_cursor--;
+            return true;
+        }
+        if (s_reader_task_cursor == 0) {
+            s_reader_task_cursor = -1;
+            return true;
+        }
+    }
+    if (s_reader_page > 0) {
+        s_reader_page--;
+        if (!s_in_trash_view && s_overlay == OVERLAY_NONE) {
+            size_t pn = reader_doc_page_task_count(&s_reader, s_reader_page);
+            s_reader_task_cursor = (pn > 0) ? ((int)pn - 1) : -1;
+        } else {
+            s_reader_task_cursor = -1;
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool toggle_focused_reader_checkbox(void)
+{
+    int line_idx = reader_focused_task_line();
+    if (line_idx < 0 || (size_t)line_idx >= s_reader.line_count) return false;
+
+    reader_line_t *ln = &s_reader.lines[line_idx];
+    if (!(ln->flags & READER_LINE_FLAG_TASK_ITEM)) return false;
+
+    size_t len = 0;
+    char *all = doc_buf_extract_all(&s_editor.doc, &len);
+    if (!all) return false;
+
+    bool now_checked = false;
+    bool ok = reader_doc_toggle_task_in_markdown(all, len, ln->task_mark_offset, &now_checked);
+    if (ok) {
+        size_t prev_cur = doc_buf_cursor(&s_editor.doc);
+        if (doc_buf_load(&s_editor.doc, all, len)) {
+            if (prev_cur <= len) doc_buf_move_to(&s_editor.doc, prev_cur);
+            if (now_checked) ln->flags |= READER_LINE_FLAG_TASK_CHECKED;
+            else ln->flags &= (uint8_t)(~READER_LINE_FLAG_TASK_CHECKED);
+            if (!save_current_document(false)) {
+                show_banner("保存エラー", "SDカードへ書き込めませんでした", 2500000LL);
+            }
+        }
+    }
+    free(all);
+    return ok;
 }
 
 static void build_current_abs_dir(char *out, size_t cap)
@@ -1050,8 +1145,8 @@ static void render_ui(bool force_full)
             render_delete_confirm_modal();
         }
     } else if (s_view == APP_VIEW_READER) {
-        reader_doc_render_page(&s_reader, s_reader_page, s_draw_fb,
-                               s_editor.filename, ble, bat, chg);
+        reader_doc_render_page_ex(&s_reader, s_reader_page, reader_focused_task_line(),
+                                  s_draw_fb, s_editor.filename, ble, bat, chg);
     } else {
         editor_render(&s_editor, s_draw_fb, now, ble, bat, chg);
         if (s_overlay == OVERLAY_GEMINI_MENU) {
@@ -2056,6 +2151,7 @@ static void run_doc_search(bool forward, bool from_cursor)
         int pm = (dlen > 0) ? (int)((found * 1000ULL) / dlen) : 0;
         if (pm > 1000) pm = 1000;
         s_reader_page = reader_doc_page_for_permille(&s_reader, pm);
+        s_reader_task_cursor = -1;
         char msg[80];
         snprintf(msg, sizeof(msg), "該当箇所へ移動 (P.%u/%u)  n:次 / N:前",
                  (unsigned)(s_reader_page + 1), (unsigned)reader_doc_page_count(&s_reader));
@@ -2452,28 +2548,56 @@ static void handle_reader_kbd(const kbd_event_t *evt, bool *out_need_render, boo
     }
 
     switch (evt->key) {
-        case KBD_KEY_RIGHT: case KBD_KEY_DOWN: case KBD_KEY_PAGE_DOWN:
-            if (s_reader_page + 1 < pages) { s_reader_page++; *out_need_render = true; }
+        case KBD_KEY_DOWN:
+            if (reader_step_next()) *out_need_render = true;
             break;
-        case KBD_KEY_LEFT: case KBD_KEY_UP: case KBD_KEY_PAGE_UP: case KBD_KEY_BACKSPACE:
-            if (s_reader_page > 0) { s_reader_page--; *out_need_render = true; }
+        case KBD_KEY_UP:
+            if (reader_step_prev()) *out_need_render = true;
+            break;
+        case KBD_KEY_RIGHT: case KBD_KEY_PAGE_DOWN:
+            if (s_reader_page + 1 < pages) { s_reader_page++; s_reader_task_cursor = -1; *out_need_render = true; }
+            break;
+        case KBD_KEY_LEFT: case KBD_KEY_PAGE_UP: case KBD_KEY_BACKSPACE:
+            if (s_reader_page > 0) { s_reader_page--; s_reader_task_cursor = -1; *out_need_render = true; }
             break;
         case KBD_KEY_HOME:
-            s_reader_page = 0; *out_need_render = true;
+            s_reader_page = 0; s_reader_task_cursor = -1; *out_need_render = true;
             break;
         case KBD_KEY_END:
-            s_reader_page = (pages > 0) ? (pages - 1) : 0; *out_need_render = true;
+            s_reader_page = (pages > 0) ? (pages - 1) : 0; s_reader_task_cursor = -1; *out_need_render = true;
+            break;
+        case KBD_KEY_ENTER:
+            if (reader_focused_task_line() >= 0 && toggle_focused_reader_checkbox()) {
+                *out_need_render = true;
+            }
             break;
         case KBD_KEY_ESC:
-            save_reader_bookmark();
-            return_to_file_list(s_editor.filename);
-            *out_need_render = true;
+            if (s_reader_task_cursor >= 0) {
+                s_reader_task_cursor = -1;
+                *out_need_render = true;
+            } else {
+                save_reader_bookmark();
+                return_to_file_list(s_editor.filename);
+                *out_need_render = true;
+            }
             break;
         case KBD_KEY_CHAR:
-            if (evt->ascii == ' ' || evt->ascii == 'j') {
-                if (s_reader_page + 1 < pages) { s_reader_page++; *out_need_render = true; }
+            if (evt->ascii == ' ') {
+                if (reader_focused_task_line() >= 0) {
+                    if (toggle_focused_reader_checkbox()) *out_need_render = true;
+                } else if (s_reader_page + 1 < pages) {
+                    s_reader_page++;
+                    s_reader_task_cursor = -1;
+                    *out_need_render = true;
+                }
+            } else if (evt->ascii == 'x' || evt->ascii == 'X') {
+                if (reader_focused_task_line() >= 0 && toggle_focused_reader_checkbox()) {
+                    *out_need_render = true;
+                }
+            } else if (evt->ascii == 'j') {
+                if (reader_step_next()) *out_need_render = true;
             } else if (evt->ascii == 'k') {
-                if (s_reader_page > 0) { s_reader_page--; *out_need_render = true; }
+                if (reader_step_prev()) *out_need_render = true;
             } else if (evt->ascii == '/') {
                 open_search_input_modal(false);
                 *out_need_render = true;
@@ -2484,9 +2608,9 @@ static void handle_reader_kbd(const kbd_event_t *evt, bool *out_need_render, boo
                 run_doc_search(false, false);
                 *out_need_render = true;
             } else if (evt->ascii == 'g') {
-                s_reader_page = 0; *out_need_render = true;
+                s_reader_page = 0; s_reader_task_cursor = -1; *out_need_render = true;
             } else if (evt->ascii == 'G') {
-                s_reader_page = (pages > 0) ? (pages - 1) : 0; *out_need_render = true;
+                s_reader_page = (pages > 0) ? (pages - 1) : 0; s_reader_task_cursor = -1; *out_need_render = true;
             } else if (evt->ascii == 'e') {
                 if (has_kbd() && !s_in_trash_view) {
                     leave_reader_to_editor();
@@ -3062,7 +3186,7 @@ static void handle_button_event(const input_event_t *evt)
                 }
             } else if (s_view == APP_VIEW_READER &&
                        (s_overlay == OVERLAY_NONE || s_overlay == OVERLAY_GEMINI_CONFIRM)) {
-                if (s_reader_page > 0) { s_reader_page--; render_ui(false); }
+                if (reader_step_prev()) render_ui(false);
             } else if (s_view == APP_VIEW_EDITOR && s_overlay == OVERLAY_NONE) {
                 editor_move_visual_lines(&s_editor, -4, false);
                 render_ui(false);
@@ -3096,7 +3220,7 @@ static void handle_button_event(const input_event_t *evt)
                 }
             } else if (s_view == APP_VIEW_READER &&
                        (s_overlay == OVERLAY_NONE || s_overlay == OVERLAY_GEMINI_CONFIRM)) {
-                if (s_reader_page + 1 < reader_doc_page_count(&s_reader)) { s_reader_page++; render_ui(false); }
+                if (reader_step_next()) render_ui(false);
             } else if (s_view == APP_VIEW_EDITOR && s_overlay == OVERLAY_NONE) {
                 editor_move_visual_lines(&s_editor, +4, false);
                 render_ui(false);
@@ -3159,9 +3283,13 @@ static void handle_button_event(const input_event_t *evt)
                 s_overlay = OVERLAY_NONE;
                 render_ui(false);
             } else if (s_view == APP_VIEW_READER) {
-                save_reader_bookmark();
-                return_to_file_list(s_editor.filename);
-                render_ui(false);
+                if (reader_focused_task_line() >= 0) {
+                    if (toggle_focused_reader_checkbox()) render_ui(false);
+                } else {
+                    save_reader_bookmark();
+                    return_to_file_list(s_editor.filename);
+                    render_ui(false);
+                }
             } else {
                 if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
                 return_to_file_list(s_editor.filename);

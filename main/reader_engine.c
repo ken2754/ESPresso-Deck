@@ -35,9 +35,22 @@ static void *rd_realloc(void *ptr, size_t sz) { return realloc(ptr, sz); }
 #define READER_CODE_PAD_X       10
 #define READER_MAX_LIST_DEPTH   8
 
-#define LINE_FLAG_CODE_FIRST    (1U << 0)
-#define LINE_FLAG_CODE_LAST     (1U << 1)
-#define LINE_FLAG_HEADING_RULE  (1U << 2)
+#define LINE_FLAG_CODE_FIRST    READER_LINE_FLAG_CODE_FIRST
+#define LINE_FLAG_CODE_LAST     READER_LINE_FLAG_CODE_LAST
+#define LINE_FLAG_HEADING_RULE  READER_LINE_FLAG_HEADING_RULE
+
+static int checkbox_box_size(int body_font_idx)
+{
+    static const int k_cb_sz[3] = { 14, 16, 18 };
+    if (body_font_idx < 0) body_font_idx = 0;
+    if (body_font_idx > 2) body_font_idx = 2;
+    return k_cb_sz[body_font_idx];
+}
+
+static int checkbox_slot_width(int body_font_idx)
+{
+    return checkbox_box_size(body_font_idx) + 8;
+}
 
 enum {
     FONT_ROLE_BODY_REG = 0,
@@ -221,6 +234,9 @@ typedef struct {
     list_level_t lists[READER_MAX_LIST_DEPTH];
     int list_depth;
     char pending_li_marker[24];
+    bool pending_is_task;
+    bool pending_task_checked;
+    uint32_t pending_task_offset;
 
     /* Active inline style flags */
     uint8_t span_flags;
@@ -322,11 +338,11 @@ typedef struct {
     uint8_t line_h;
 } glyph_atom_t;
 
-static void emit_atoms_as_line(builder_t *b, const glyph_atom_t *atoms, size_t start, size_t end,
-                               int left_x, bool is_heading_last)
+static reader_line_t *emit_atoms_as_line(builder_t *b, const glyph_atom_t *atoms, size_t start, size_t end,
+                                         int left_x, bool is_heading_last)
 {
     reader_line_t *ln = push_line(b->rd);
-    if (!ln) return;
+    if (!ln) return NULL;
 
     ln->kind = READER_LINE_TEXT;
     ln->heading_level = (uint8_t)b->heading_level;
@@ -337,7 +353,8 @@ static void emit_atoms_as_line(builder_t *b, const glyph_atom_t *atoms, size_t s
         ln->flags |= LINE_FLAG_HEADING_RULE;
     }
 
-    int max_lh = 16;
+    const epd_font_t *bf = resolve_role_font(b->body_font_idx, FONT_ROLE_BODY_REG);
+    int max_lh = bf ? bf->line_height : 20;
     int pen_x = 0;
     size_t i = start;
     while (i < end) {
@@ -373,16 +390,27 @@ static void emit_atoms_as_line(builder_t *b, const glyph_atom_t *atoms, size_t s
 
     int extra = (ln->flags & LINE_FLAG_HEADING_RULE) ? 8 : READER_LINE_GAP;
     ln->height = (int16_t)(max_lh + extra);
+    return ln;
 }
 
 static void flush_paragraph(builder_t *b, bool add_trailing_space)
 {
-    if (b->para_span_count == 0 && b->pending_li_marker[0] == '\0') return;
+    if (b->para_span_count == 0 && b->pending_li_marker[0] == '\0' && !b->pending_is_task) return;
+
+    bool is_task = b->pending_is_task;
+    bool task_checked = b->pending_task_checked;
+    uint32_t task_offset = b->pending_task_offset;
+    b->pending_is_task = false;
 
     int base_left = READER_MARGIN_X + b->quote_depth * READER_QUOTE_INDENT;
     int list_indent = (b->list_depth > 0) ? (b->list_depth * READER_LIST_INDENT) : 0;
     int first_left = base_left + ((b->list_depth > 0) ? ((b->list_depth - 1) * READER_LIST_INDENT) : 0);
     int cont_left = base_left + list_indent;
+    if (is_task) {
+        int cb_slot = checkbox_slot_width(b->body_font_idx);
+        first_left += cb_slot;
+        if (cont_left < first_left) cont_left = first_left;
+    }
 
     /* Tokenize styled spans into glyph atoms */
     size_t est_atoms = b->para_text.len + 32;
@@ -395,8 +423,8 @@ static void flush_paragraph(builder_t *b, bool add_trailing_space)
     }
     size_t atom_count = 0;
 
-    /* Prepend list marker (e.g., "• ", "1. ", "☐ ", "☑ ") if pending */
-    if (b->pending_li_marker[0] != '\0') {
+    /* Prepend non-task list marker (e.g., "• ", "1. ") if pending */
+    if (!is_task && b->pending_li_marker[0] != '\0') {
         size_t mlen = strlen(b->pending_li_marker);
         uint32_t m_off = (uint32_t)b->para_text.len;
         sb_append(&b->para_text, b->pending_li_marker, mlen);
@@ -416,6 +444,8 @@ static void flush_paragraph(builder_t *b, bool add_trailing_space)
             a->line_h = mf ? mf->line_height : 20;
         }
         b->pending_li_marker[0] = '\0';
+    } else {
+        b->pending_li_marker[0] = '\0';
     }
 
     for (size_t s = 0; s < b->para_span_count; s++) {
@@ -434,6 +464,15 @@ static void flush_paragraph(builder_t *b, bool add_trailing_space)
             a->font_role = sp->font_role;
             a->adv = (cp == '\n') ? 0 : (uint8_t)epd_gfx_char_advance(f, cp);
             a->line_h = f ? f->line_height : 20;
+        }
+    }
+
+    if (atom_count == 0 && is_task) {
+        reader_line_t *ln = emit_atoms_as_line(b, atoms, 0, 0, first_left, true);
+        if (ln) {
+            ln->flags |= READER_LINE_FLAG_TASK_ITEM;
+            if (task_checked) ln->flags |= READER_LINE_FLAG_TASK_CHECKED;
+            ln->task_mark_offset = task_offset;
         }
     }
 
@@ -499,7 +538,12 @@ static void flush_paragraph(builder_t *b, bool add_trailing_space)
         }
 
         bool is_last = (end >= atom_count) || (forced_nl && end + 1 >= atom_count);
-        emit_atoms_as_line(b, atoms, start, end, cur_left, is_last);
+        reader_line_t *ln = emit_atoms_as_line(b, atoms, start, end, cur_left, is_last);
+        if (ln && line_num == 0 && is_task) {
+            ln->flags |= READER_LINE_FLAG_TASK_ITEM;
+            if (task_checked) ln->flags |= READER_LINE_FLAG_TASK_CHECKED;
+            ln->task_mark_offset = task_offset;
+        }
         line_num++;
 
         idx = forced_nl ? (end + 1) : end;
@@ -630,12 +674,16 @@ static int md_enter_block(MD_BLOCKTYPE type, void *detail, void *userdata)
             const MD_BLOCK_LI_DETAIL *d = (const MD_BLOCK_LI_DETAIL *)detail;
             flush_paragraph(b, false);
             if (d && d->is_task) {
-                bool checked = (d->task_mark == 'x' || d->task_mark == 'X');
-                snprintf(b->pending_li_marker, sizeof(b->pending_li_marker), "%s ", checked ? "☑" : "☐");
+                b->pending_is_task = true;
+                b->pending_task_checked = (d->task_mark == 'x' || d->task_mark == 'X');
+                b->pending_task_offset = (uint32_t)d->task_mark_offset;
+                b->pending_li_marker[0] = '\0';
             } else if (b->list_depth > 0 && b->lists[b->list_depth - 1].ordered) {
+                b->pending_is_task = false;
                 snprintf(b->pending_li_marker, sizeof(b->pending_li_marker), "%d. ",
                          b->lists[b->list_depth - 1].next_num++);
             } else {
+                b->pending_is_task = false;
                 snprintf(b->pending_li_marker, sizeof(b->pending_li_marker), "• ");
             }
             break;
@@ -1007,8 +1055,89 @@ static void render_reader_top_header(uint8_t *fb,
     }
 }
 
+size_t reader_doc_page_task_count(const reader_doc_t *rd, size_t page_idx)
+{
+    if (!rd || !rd->page_starts || rd->page_count == 0 || page_idx >= rd->page_count) {
+        return 0;
+    }
+    uint32_t l_start = rd->page_starts[page_idx];
+    uint32_t l_end = rd->page_starts[page_idx + 1];
+    size_t count = 0;
+    for (uint32_t li = l_start; li < l_end && li < rd->line_count; li++) {
+        if (rd->lines[li].flags & READER_LINE_FLAG_TASK_ITEM) {
+            count++;
+        }
+    }
+    return count;
+}
+
+int reader_doc_page_task_line(const reader_doc_t *rd, size_t page_idx, int task_idx)
+{
+    if (!rd || !rd->page_starts || rd->page_count == 0 || page_idx >= rd->page_count || task_idx < 0) {
+        return -1;
+    }
+    uint32_t l_start = rd->page_starts[page_idx];
+    uint32_t l_end = rd->page_starts[page_idx + 1];
+    int seen = 0;
+    for (uint32_t li = l_start; li < l_end && li < rd->line_count; li++) {
+        if (rd->lines[li].flags & READER_LINE_FLAG_TASK_ITEM) {
+            if (seen == task_idx) return (int)li;
+            seen++;
+        }
+    }
+    return -1;
+}
+
+bool reader_doc_toggle_task_in_markdown(char *utf8_buf,
+                                        size_t len,
+                                        uint32_t mark_offset,
+                                        bool *out_now_checked)
+{
+    if (!utf8_buf || mark_offset == 0 || (size_t)mark_offset + 1 >= len) {
+        return false;
+    }
+    if (utf8_buf[mark_offset - 1] != '[' || utf8_buf[mark_offset + 1] != ']') {
+        return false;
+    }
+    char cur = utf8_buf[mark_offset];
+    if (cur == ' ') {
+        utf8_buf[mark_offset] = 'x';
+        if (out_now_checked) *out_now_checked = true;
+        return true;
+    }
+    if (cur == 'x' || cur == 'X') {
+        utf8_buf[mark_offset] = ' ';
+        if (out_now_checked) *out_now_checked = false;
+        return true;
+    }
+    return false;
+}
+
+static void draw_task_checkbox(uint8_t *fb, int x, int y, int sz, bool checked, uint8_t fg)
+{
+    if (sz < 10) sz = 10;
+    /* Crisp 2px rounded border so empty [ ] and checked [x] are unmistakable on 1bpp e-paper */
+    epd_gfx_rounded_rect(fb, x, y, sz, sz, 2, fg);
+    epd_gfx_rect(fb, x + 1, y + 1, sz - 2, sz - 2, fg);
+
+    if (checked) {
+        /* Bold 2px checkmark inside the inner clear region */
+        int x0 = x + 3;
+        int y0 = y + sz / 2;
+        int x1 = x + (sz * 42) / 100;
+        int y1 = y + sz - 4;
+        int x2 = x + sz - 4;
+        int y2 = y + 4;
+        epd_gfx_line(fb, x0, y0, x1, y1, fg);
+        epd_gfx_line(fb, x0, y0 - 1, x1, y1 - 1, fg);
+        epd_gfx_line(fb, x1, y1, x2, y2, fg);
+        epd_gfx_line(fb, x1, y1 - 1, x2, y2 - 1, fg);
+    }
+}
+
 static void render_reader_status_bar(const reader_doc_t *rd,
                                      size_t page_idx,
+                                     bool task_focused,
                                      uint8_t *fb,
                                      const char *filename,
                                      const char *ble_status,
@@ -1050,8 +1179,14 @@ static void render_reader_status_bar(const reader_doc_t *rd,
 
     static const int k_font_px[3] = { 16, 20, 24 };
     int fpx = (rd->body_font_idx >= 0 && rd->body_font_idx < 3) ? k_font_px[rd->body_font_idx] : 20;
-    char linfo[72];
-    if (kbd_connected) {
+    char linfo[128];
+    if (task_focused) {
+        if (w >= 640) {
+            snprintf(linfo, sizeof(linfo), "%dpx  押:チェック切替  上下:移動  BOOT短:メニュー", fpx);
+        } else {
+            snprintf(linfo, sizeof(linfo), "%dpx  押:切替 BOOT短:メニュー", fpx);
+        }
+    } else if (kbd_connected) {
         if (w >= 640) {
             snprintf(linfo, sizeof(linfo), "%dpx  /:検索 e:編集 m:MD/TXT ^G:同期", fpx);
         } else {
@@ -1070,16 +1205,19 @@ static void render_reader_status_bar(const reader_doc_t *rd,
     }
 }
 
-void reader_doc_render_page(const reader_doc_t *rd,
-                            size_t page_idx,
-                            uint8_t *fb,
-                            const char *filename,
-                            const char *ble_status,
-                            int bat_pct,
-                            bool is_charging)
+void reader_doc_render_page_ex(const reader_doc_t *rd,
+                               size_t page_idx,
+                               int focused_line_idx,
+                               uint8_t *fb,
+                               const char *filename,
+                               const char *ble_status,
+                               int bat_pct,
+                               bool is_charging)
 {
     if (!rd || !fb) return;
     epd_gfx_clear(fb, EPD_GFX_WHITE);
+
+    bool task_focused = false;
 
     if (rd->page_starts && rd->page_count > 0) {
         if (page_idx >= rd->page_count) page_idx = rd->page_count - 1;
@@ -1140,7 +1278,34 @@ void reader_doc_render_page(const reader_doc_t *rd,
                 continue;
             }
 
-            /* Normal / Heading / List / Table text line */
+            /* Normal / Heading / List / Task / Table text line */
+            bool is_task = (ln->flags & READER_LINE_FLAG_TASK_ITEM) != 0;
+            bool is_focused = (focused_line_idx >= 0 && li == (uint32_t)focused_line_idx);
+            int text_h = ln->height - READER_LINE_GAP;
+            if (text_h < 16) text_h = ln->height;
+            uint8_t fg = EPD_GFX_BLACK;
+
+            if (is_focused) {
+                int slot_w = is_task ? checkbox_slot_width(rd->body_font_idx) : 0;
+                int pill_x = ln->left_x - slot_w - 6;
+                if (pill_x < 4) pill_x = 4;
+                int pill_w = w - pill_x - (READER_MARGIN_X - 6);
+                if (pill_w > 0) {
+                    epd_gfx_fill_rounded_rect(fb, pill_x, pen_y - 1, pill_w, text_h + 2, 4, EPD_GFX_BLACK);
+                    fg = EPD_GFX_WHITE;
+                }
+                if (is_task) task_focused = true;
+            }
+
+            if (is_task) {
+                int sz = checkbox_box_size(rd->body_font_idx);
+                int cb_x = ln->left_x - checkbox_slot_width(rd->body_font_idx);
+                int cb_y = pen_y + (text_h - sz) / 2;
+                if (cb_y < pen_y) cb_y = pen_y;
+                draw_task_checkbox(fb, cb_x, cb_y, sz,
+                                   (ln->flags & READER_LINE_FLAG_TASK_CHECKED) != 0, fg);
+            }
+
             for (uint16_t ri = 0; ri < ln->run_count; ri++) {
                 const reader_run_t *r = &rd->runs[ln->first_run + ri];
                 const epd_font_t *f = resolve_role_font(rd->body_font_idx, r->font_role);
@@ -1151,20 +1316,20 @@ void reader_doc_render_page(const reader_doc_t *rd,
 
                 /* Inline code badge box */
                 if (r->flags & READER_RUN_CODE) {
-                    epd_gfx_rect(fb, rx - 2, ry, r->width + 4, f->line_height + 2, EPD_GFX_BLACK);
+                    epd_gfx_rect(fb, rx - 2, ry, r->width + 4, f->line_height + 2, fg);
                     ry += 1;
                 }
 
-                draw_run_slice(fb, rx, ry, rd->text_pool + r->text_off, r->text_len, f, EPD_GFX_BLACK);
+                draw_run_slice(fb, rx, ry, rd->text_pool + r->text_off, r->text_len, f, fg);
 
                 /* Underline for *italic* or [link] */
                 if (r->flags & (READER_RUN_ITALIC | READER_RUN_LINK)) {
-                    epd_gfx_hline(fb, rx, ry + f->line_height - 1, r->width, EPD_GFX_BLACK);
+                    epd_gfx_hline(fb, rx, ry + f->line_height - 1, r->width, fg);
                 }
 
                 /* Strikethrough for ~~del~~ */
                 if (r->flags & READER_RUN_STRIKE) {
-                    epd_gfx_hline(fb, rx, ry + (f->line_height / 2), r->width, EPD_GFX_BLACK);
+                    epd_gfx_hline(fb, rx, ry + (f->line_height / 2), r->width, fg);
                 }
             }
 
@@ -1172,9 +1337,9 @@ void reader_doc_render_page(const reader_doc_t *rd,
             if (ln->flags & LINE_FLAG_HEADING_RULE) {
                 int rule_y = pen_y + ln->height - 4;
                 int rule_w = w - ln->left_x - READER_MARGIN_X;
-                epd_gfx_hline(fb, ln->left_x, rule_y, rule_w, EPD_GFX_BLACK);
+                epd_gfx_hline(fb, ln->left_x, rule_y, rule_w, fg);
                 if (ln->heading_level == 1) {
-                    epd_gfx_hline(fb, ln->left_x, rule_y + 1, rule_w, EPD_GFX_BLACK);
+                    epd_gfx_hline(fb, ln->left_x, rule_y + 1, rule_w, fg);
                 }
             }
 
@@ -1182,5 +1347,16 @@ void reader_doc_render_page(const reader_doc_t *rd,
         }
     }
 
-    render_reader_status_bar(rd, page_idx, fb, filename, ble_status, bat_pct, is_charging);
+    render_reader_status_bar(rd, page_idx, task_focused, fb, filename, ble_status, bat_pct, is_charging);
+}
+
+void reader_doc_render_page(const reader_doc_t *rd,
+                            size_t page_idx,
+                            uint8_t *fb,
+                            const char *filename,
+                            const char *ble_status,
+                            int bat_pct,
+                            bool is_charging)
+{
+    reader_doc_render_page_ex(rd, page_idx, -1, fb, filename, ble_status, bat_pct, is_charging);
 }

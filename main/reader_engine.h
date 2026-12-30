@@ -33,15 +33,22 @@ typedef struct {
     int16_t width;            /* Rendered pixel width */
 } reader_run_t;
 
+#define READER_LINE_FLAG_CODE_FIRST    (1U << 0)
+#define READER_LINE_FLAG_CODE_LAST     (1U << 1)
+#define READER_LINE_FLAG_HEADING_RULE  (1U << 2)
+#define READER_LINE_FLAG_TASK_ITEM     (1U << 3)
+#define READER_LINE_FLAG_TASK_CHECKED  (1U << 4)
+
 typedef struct {
     uint8_t kind;             /* reader_line_kind_t */
     uint8_t heading_level;    /* 0=body, 1=H1, 2=H2, 3+=H3 */
     uint8_t quote_depth;      /* Blockquote nesting depth */
-    uint8_t flags;            /* bit0=code_first, bit1=code_last, bit2=heading_rule */
-    int16_t left_x;           /* Starting X coordinate */
+    uint8_t flags;            /* READER_LINE_FLAG_* bitmask */
+    int16_t left_x;           /* Starting X coordinate of text runs */
     int16_t height;           /* Pixel height of this visual line */
     uint32_t first_run;       /* Index into runs[] */
     uint16_t run_count;
+    uint32_t task_mark_offset;/* Byte offset of ' '/'x' in source Markdown (when TASK_ITEM) */
 } reader_line_t;
 
 typedef struct {
@@ -101,7 +108,39 @@ size_t reader_doc_page_for_permille(const reader_doc_t *rd, int permille);
 int reader_doc_permille_for_page(const reader_doc_t *rd, size_t page_idx);
 
 /**
- * @brief Render the specified page and reader status bar into a 1bpp framebuffer.
+ * @brief Count Markdown task-list checkbox items visible on page_idx.
+ */
+size_t reader_doc_page_task_count(const reader_doc_t *rd, size_t page_idx);
+
+/**
+ * @brief Return global line index of the task_idx-th checkbox on page_idx (or -1).
+ */
+int reader_doc_page_task_line(const reader_doc_t *rd, size_t page_idx, int task_idx);
+
+/**
+ * @brief Toggle the single '[ ]' <-> '[x]' mark byte at mark_offset in a Markdown buffer.
+ * @return true if toggled cleanly, writing new checked state to *out_now_checked.
+ */
+bool reader_doc_toggle_task_in_markdown(char *utf8_buf,
+                                        size_t len,
+                                        uint32_t mark_offset,
+                                        bool *out_now_checked);
+
+/**
+ * @brief Render the specified page and reader status bar into a 1bpp framebuffer,
+ *        optionally highlighting focused_line_idx (e.g. active checkbox row, or -1).
+ */
+void reader_doc_render_page_ex(const reader_doc_t *rd,
+                               size_t page_idx,
+                               int focused_line_idx,
+                               uint8_t *fb,
+                               const char *filename,
+                               const char *ble_status,
+                               int bat_pct,
+                               bool is_charging);
+
+/**
+ * @brief Render the specified page and reader status bar (no focused task line).
  */
 void reader_doc_render_page(const reader_doc_t *rd,
                             size_t page_idx,
