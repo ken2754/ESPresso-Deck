@@ -746,6 +746,45 @@ static void render_ui(bool force_full)
     submit_frame(force_full);
 }
 
+/* ---------- Dedicated 16KB Network/TLS Worker Task ---------- */
+/* Runs Wi-Fi / mbedTLS / Gemini / Drive sync on a guaranteed 16KB stack
+ * so the main task never overflows even if sdkconfig retains default stack size. */
+
+typedef struct {
+    void (*fn)(void *);
+    void *arg;
+    SemaphoreHandle_t done_sem;
+} net_worker_req_t;
+
+static void net_worker_task(void *pv)
+{
+    net_worker_req_t *req = (net_worker_req_t *)pv;
+    if (req && req->fn) {
+        req->fn(req->arg);
+    }
+    if (req && req->done_sem) {
+        xSemaphoreGive(req->done_sem);
+    }
+    vTaskDelete(NULL);
+}
+
+static void run_on_net_worker(void (*fn)(void *), void *arg)
+{
+    SemaphoreHandle_t sem = xSemaphoreCreateBinary();
+    if (!sem) {
+        fn(arg);
+        return;
+    }
+    net_worker_req_t req = { .fn = fn, .arg = arg, .done_sem = sem };
+    if (xTaskCreatePinnedToCore(net_worker_task, "net_worker", 16384, &req, 5, NULL, 0) == pdPASS) {
+        xSemaphoreTake(sem, portMAX_DELAY);
+    } else {
+        ESP_LOGW(TAG, "Failed to spawn net_worker (16KB); running inline");
+        fn(arg);
+    }
+    vSemaphoreDelete(sem);
+}
+
 /* ---------- Gemini Kanji Conversion (On-Demand Wi-Fi) ---------- */
 
 static void gemini_progress_cb(int cur, int total, void *ctx)
@@ -757,8 +796,9 @@ static void gemini_progress_cb(int cur, int total, void *ctx)
     render_ui(false);
 }
 
-static void run_gemini_conversion(bool whole_document)
+static void run_gemini_conversion_impl(void *arg)
 {
+    bool whole_document = (*(const bool *)arg);
     s_overlay = OVERLAY_NONE;
     clear_kanji_rollback();
 
@@ -866,6 +906,11 @@ static void run_gemini_conversion(bool whole_document)
     render_ui(true);
 }
 
+static void run_gemini_conversion(bool whole_document)
+{
+    run_on_net_worker(run_gemini_conversion_impl, &whole_document);
+}
+
 /* ---------- Google Drive 3-Way Bidirectional Sync (On-Demand Wi-Fi) ---------- */
 
 static void set_sync_banner(const char *msg, int64_t duration_us)
@@ -880,8 +925,9 @@ static void gdrive_progress_cb(const char *status_msg, void *ctx)
     render_ui(false);
 }
 
-static void run_gdrive_sync(void)
+static void run_gdrive_sync_impl(void *arg)
 {
+    (void)arg;
     s_overlay = OVERLAY_NONE;
     clear_kanji_rollback();
 
@@ -982,6 +1028,11 @@ static void run_gdrive_sync(void)
         }
     }
     render_ui(true);
+}
+
+static void run_gdrive_sync(void)
+{
+    run_on_net_worker(run_gdrive_sync_impl, NULL);
 }
 
 /* ---------- Session Persistence & Sleep Splash Screen ---------- */
@@ -1172,6 +1223,12 @@ static void render_sleep_splash_screen(void)
     }
 }
 
+static void wifi_portal_worker_fn(void *arg)
+{
+    (void)arg;
+    wifi_portal_start(300);
+}
+
 static void launch_setup_portal(void)
 {
     if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
@@ -1195,7 +1252,7 @@ static void launch_setup_portal(void)
     }
     epd_3in97_display_frame(s_draw_fb, false);
 
-    wifi_portal_start(300);
+    run_on_net_worker(wifi_portal_worker_fn, NULL);
     esp_restart();
 }
 

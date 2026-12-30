@@ -739,21 +739,30 @@ static esp_err_t resolve_root_folder(const char *spec,
         if (out_err && err_cap > 0) out_err[0] = '\0';
     }
 
-    /* 2. Search folder by name in My Drive */
-    char esc_name[256];
-    escape_drive_query_literal(parsed, esc_name, sizeof(esc_name));
-    char query[384];
-    snprintf(query, sizeof(query),
-             "mimeType='%s' and name='%s' and trashed=false",
-             GDRIVE_FOLDER_MIME, esc_name);
-    char enc_q[768];
-    gdrive_url_encode(query, enc_q, sizeof(enc_q));
+    /* 2. Search folder by name in My Drive (heap-allocated scratch to keep task stack lean) */
+    typedef struct {
+        char esc_name[256];
+        char query[384];
+        char enc_q[768];
+        char url[1280];
+    } resolve_scratch_t;
 
-    char url[1024];
-    snprintf(url, sizeof(url), "%s?q=%s&fields=files(id,name)&pageSize=10", GDRIVE_API_FILES, enc_q);
+    resolve_scratch_t *sc = (resolve_scratch_t *)gd_alloc(sizeof(*sc));
+    if (!sc) return ESP_ERR_NO_MEM;
+    memset(sc, 0, sizeof(*sc));
+
+    escape_drive_query_literal(parsed, sc->esc_name, sizeof(sc->esc_name));
+    snprintf(sc->query, sizeof(sc->query),
+             "mimeType='%s' and name='%s' and trashed=false",
+             GDRIVE_FOLDER_MIME, sc->esc_name);
+    gdrive_url_encode(sc->query, sc->enc_q, sizeof(sc->enc_q));
+    snprintf(sc->url, sizeof(sc->url), "%s?q=%s&fields=files(id,name)&pageSize=10",
+             GDRIVE_API_FILES, sc->enc_q);
+
     cJSON *resp = NULL;
     int status = 0;
-    esp_err_t err = google_http_json_auth(HTTP_METHOD_GET, url, NULL, &resp, &status, out_err, err_cap);
+    esp_err_t err = google_http_json_auth(HTTP_METHOD_GET, sc->url, NULL, &resp, &status, out_err, err_cap);
+    free(sc);
     if (err != ESP_OK || !resp) return (err != ESP_OK) ? err : ESP_FAIL;
 
     cJSON *files = cJSON_GetObjectItem(resp, "files");
@@ -840,46 +849,50 @@ static esp_err_t scan_remote_folder(sync_ctx_t *ctx,
 {
     if (depth > GDRIVE_MAX_DEPTH || ctx->remote_count >= GDRIVE_MAX_SYNC_FILES) return ESP_OK;
 
-    char query[256];
-    snprintf(query, sizeof(query), "'%s' in parents and trashed=false", folder_id);
-    char enc_q[512];
-    gdrive_url_encode(query, enc_q, sizeof(enc_q));
-
-    /* Collect subfolders to recurse AFTER finishing pagination of current folder */
     typedef struct {
         char id[GDRIVE_ID_MAX];
         char rel[GDRIVE_PATH_MAX];
     } sub_item_t;
-    sub_item_t *subs = (sub_item_t *)gd_alloc(32 * sizeof(sub_item_t));
-    size_t sub_count = 0;
+    typedef struct {
+        char query[256];
+        char enc_q[512];
+        char page_token[256];
+        char enc_pt[384];
+        char url[1280];
+        char rel[GDRIVE_PATH_MAX];
+    } scan_scratch_t;
 
-    char page_token[256] = {0};
-    const size_t url_cap = 1280;
-    char *url = (char *)gd_alloc(url_cap);
-    if (!url) {
+    sub_item_t *subs = (sub_item_t *)gd_alloc(32 * sizeof(sub_item_t));
+    scan_scratch_t *sc = (scan_scratch_t *)gd_alloc(sizeof(*sc));
+    if (!sc) {
         free(subs);
         return ESP_ERR_NO_MEM;
     }
+    memset(sc, 0, sizeof(*sc));
+    size_t sub_count = 0;
+
+    snprintf(sc->query, sizeof(sc->query), "'%s' in parents and trashed=false", folder_id);
+    gdrive_url_encode(sc->query, sc->enc_q, sizeof(sc->enc_q));
+
     esp_err_t result = ESP_OK;
 
     for (;;) {
-        if (page_token[0]) {
-            char enc_pt[384];
-            gdrive_url_encode(page_token, enc_pt, sizeof(enc_pt));
-            snprintf(url, url_cap,
+        if (sc->page_token[0]) {
+            gdrive_url_encode(sc->page_token, sc->enc_pt, sizeof(sc->enc_pt));
+            snprintf(sc->url, sizeof(sc->url),
                      "%s?q=%s&fields=nextPageToken,files(id,name,mimeType,md5Checksum,modifiedTime,size)"
                      "&pageSize=100&pageToken=%s",
-                     GDRIVE_API_FILES, enc_q, enc_pt);
+                     GDRIVE_API_FILES, sc->enc_q, sc->enc_pt);
         } else {
-            snprintf(url, url_cap,
+            snprintf(sc->url, sizeof(sc->url),
                      "%s?q=%s&fields=nextPageToken,files(id,name,mimeType,md5Checksum,modifiedTime,size)"
                      "&pageSize=100",
-                     GDRIVE_API_FILES, enc_q);
+                     GDRIVE_API_FILES, sc->enc_q);
         }
 
         cJSON *resp = NULL;
         int status = 0;
-        esp_err_t err = google_http_json_auth(HTTP_METHOD_GET, url, NULL, &resp, &status, out_err, err_cap);
+        esp_err_t err = google_http_json_auth(HTTP_METHOD_GET, sc->url, NULL, &resp, &status, out_err, err_cap);
         if (err != ESP_OK || !resp) {
             result = (err != ESP_OK) ? err : ESP_FAIL;
             break;
@@ -899,23 +912,22 @@ static esp_err_t scan_remote_folder(sync_ctx_t *ctx,
                 if (!jid || !cJSON_IsString(jid) || !jname || !cJSON_IsString(jname)) continue;
                 if (jname->valuestring[0] == '.') continue;
 
-                char rel[GDRIVE_PATH_MAX];
                 if (rel_prefix && rel_prefix[0]) {
-                    int rn = snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, jname->valuestring);
-                    if (rn <= 0 || (size_t)rn >= sizeof(rel)) continue;
+                    int rn = snprintf(sc->rel, sizeof(sc->rel), "%s/%s", rel_prefix, jname->valuestring);
+                    if (rn <= 0 || (size_t)rn >= sizeof(sc->rel)) continue;
                 } else {
-                    int rn = snprintf(rel, sizeof(rel), "%s", jname->valuestring);
-                    if (rn <= 0 || (size_t)rn >= sizeof(rel)) continue;
+                    int rn = snprintf(sc->rel, sizeof(sc->rel), "%s", jname->valuestring);
+                    if (rn <= 0 || (size_t)rn >= sizeof(sc->rel)) continue;
                 }
 
                 bool is_folder = jmime && cJSON_IsString(jmime) &&
                                  strcmp(jmime->valuestring, GDRIVE_FOLDER_MIME) == 0;
                 if (is_folder) {
-                    record_remote_dir(ctx, rel, jid->valuestring);
+                    record_remote_dir(ctx, sc->rel, jid->valuestring);
                     if (subs && sub_count < 32 && depth < GDRIVE_MAX_DEPTH) {
                         strncpy(subs[sub_count].id, jid->valuestring, sizeof(subs[sub_count].id) - 1);
                         subs[sub_count].id[sizeof(subs[sub_count].id) - 1] = '\0';
-                        strncpy(subs[sub_count].rel, rel, sizeof(subs[sub_count].rel) - 1);
+                        strncpy(subs[sub_count].rel, sc->rel, sizeof(subs[sub_count].rel) - 1);
                         subs[sub_count].rel[sizeof(subs[sub_count].rel) - 1] = '\0';
                         sub_count++;
                     }
@@ -928,7 +940,7 @@ static esp_err_t scan_remote_folder(sync_ctx_t *ctx,
 
                 remote_file_t *rf = &ctx->remotes[ctx->remote_count++];
                 memset(rf, 0, sizeof(*rf));
-                strncpy(rf->rel_path, rel, sizeof(rf->rel_path) - 1);
+                strncpy(rf->rel_path, sc->rel, sizeof(rf->rel_path) - 1);
                 strncpy(rf->id, jid->valuestring, sizeof(rf->id) - 1);
                 strncpy(rf->parent_id, folder_id, sizeof(rf->parent_id) - 1);
                 strncpy(rf->md5, jmd5->valuestring, sizeof(rf->md5) - 1);
@@ -940,15 +952,15 @@ static esp_err_t scan_remote_folder(sync_ctx_t *ctx,
 
         cJSON *npt = cJSON_GetObjectItem(resp, "nextPageToken");
         if (npt && cJSON_IsString(npt) && npt->valuestring && npt->valuestring[0]) {
-            strncpy(page_token, npt->valuestring, sizeof(page_token) - 1);
-            page_token[sizeof(page_token) - 1] = '\0';
+            strncpy(sc->page_token, npt->valuestring, sizeof(sc->page_token) - 1);
+            sc->page_token[sizeof(sc->page_token) - 1] = '\0';
             cJSON_Delete(resp);
         } else {
             cJSON_Delete(resp);
             break;
         }
     }
-    free(url);
+    free(sc);
 
     if (result == ESP_OK && subs) {
         for (size_t i = 0; i < sub_count; i++) {

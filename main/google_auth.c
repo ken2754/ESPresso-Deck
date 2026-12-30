@@ -116,34 +116,46 @@ static esp_err_t load_creds_from_nvs_locked(void)
     free(json_buf);
     if (!root) return ESP_ERR_INVALID_RESPONSE;
 
-    char new_cid[256] = {0};
-    char new_csec[256] = {0};
-    char new_rtok[1024] = {0};
-    char new_atok[2048] = {0};
+    typedef struct {
+        char new_cid[256];
+        char new_csec[256];
+        char new_rtok[1024];
+        char new_atok[2048];
+    } parsed_creds_t;
 
-    copy_json_str(root, "client_id", new_cid, sizeof(new_cid));
-    copy_json_str(root, "client_secret", new_csec, sizeof(new_csec));
-    copy_json_str(root, "refresh_token", new_rtok, sizeof(new_rtok));
-    copy_json_str(root, "token", new_atok, sizeof(new_atok));
-    if (new_atok[0] == '\0') copy_json_str(root, "access_token", new_atok, sizeof(new_atok));
+    parsed_creds_t *tmp = (parsed_creds_t *)calloc(1, sizeof(*tmp));
+    if (!tmp) {
+        cJSON_Delete(root);
+        return ESP_ERR_NO_MEM;
+    }
+
+    copy_json_str(root, "client_id", tmp->new_cid, sizeof(tmp->new_cid));
+    copy_json_str(root, "client_secret", tmp->new_csec, sizeof(tmp->new_csec));
+    copy_json_str(root, "refresh_token", tmp->new_rtok, sizeof(tmp->new_rtok));
+    copy_json_str(root, "token", tmp->new_atok, sizeof(tmp->new_atok));
+    if (tmp->new_atok[0] == '\0') copy_json_str(root, "access_token", tmp->new_atok, sizeof(tmp->new_atok));
     cJSON_Delete(root);
 
-    if (new_rtok[0] == '\0' && new_atok[0] == '\0') return ESP_ERR_INVALID_STATE;
+    if (tmp->new_rtok[0] == '\0' && tmp->new_atok[0] == '\0') {
+        free(tmp);
+        return ESP_ERR_INVALID_STATE;
+    }
 
-    strncpy(s_client_id, new_cid, sizeof(s_client_id) - 1);
-    strncpy(s_client_secret, new_csec, sizeof(s_client_secret) - 1);
-    strncpy(s_refresh_token, new_rtok, sizeof(s_refresh_token) - 1);
+    strncpy(s_client_id, tmp->new_cid, sizeof(s_client_id) - 1);
+    strncpy(s_client_secret, tmp->new_csec, sizeof(s_client_secret) - 1);
+    strncpy(s_refresh_token, tmp->new_rtok, sizeof(s_refresh_token) - 1);
 
     uint32_t new_hash = compute_cred_hash();
     if (new_hash != s_cred_hash) {
         s_cred_hash = new_hash;
         s_access_token[0] = '\0';
         s_expires_at_mono_s = 0;
-        if (new_atok[0] != '\0' && s_refresh_token[0] == '\0') {
-            strncpy(s_access_token, new_atok, sizeof(s_access_token) - 1);
+        if (tmp->new_atok[0] != '\0' && s_refresh_token[0] == '\0') {
+            strncpy(s_access_token, tmp->new_atok, sizeof(s_access_token) - 1);
             s_expires_at_mono_s = (esp_timer_get_time() / 1000000LL) + 1800;
         }
     }
+    free(tmp);
     return ESP_OK;
 }
 

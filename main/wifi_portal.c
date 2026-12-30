@@ -328,7 +328,7 @@ esp_err_t wifi_portal_start(int timeout_sec)
     ESP_ERROR_CHECK(esp_wifi_start());
 
     httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
-    hcfg.stack_size = 6144;
+    hcfg.stack_size = 8192;
     if (httpd_start(&s_server, &hcfg) == ESP_OK) {
         httpd_uri_t get_u = { .uri = "/", .method = HTTP_GET, .handler = portal_get_handler };
         httpd_uri_t post_u = { .uri = "/save", .method = HTTP_POST, .handler = portal_post_save_handler };
