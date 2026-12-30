@@ -367,7 +367,7 @@ static void render_status_bar(const editor_state_t *ed,
     }
 
     /* Center/Left info: Toast or Filename + Line/Col/CharCount */
-    char info[160];
+    char info[224];
     if (ed->toast[0] != '\0' && now_us < ed->toast_until_us) {
         snprintf(info, sizeof(info), "%s", ed->toast);
     } else {

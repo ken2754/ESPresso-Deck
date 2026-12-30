@@ -854,19 +854,24 @@ static esp_err_t scan_remote_folder(sync_ctx_t *ctx,
     size_t sub_count = 0;
 
     char page_token[256] = {0};
+    const size_t url_cap = 1280;
+    char *url = (char *)gd_alloc(url_cap);
+    if (!url) {
+        free(subs);
+        return ESP_ERR_NO_MEM;
+    }
     esp_err_t result = ESP_OK;
 
     for (;;) {
-        char url[1024];
         if (page_token[0]) {
             char enc_pt[384];
             gdrive_url_encode(page_token, enc_pt, sizeof(enc_pt));
-            snprintf(url, sizeof(url),
+            snprintf(url, url_cap,
                      "%s?q=%s&fields=nextPageToken,files(id,name,mimeType,md5Checksum,modifiedTime,size)"
                      "&pageSize=100&pageToken=%s",
                      GDRIVE_API_FILES, enc_q, enc_pt);
         } else {
-            snprintf(url, sizeof(url),
+            snprintf(url, url_cap,
                      "%s?q=%s&fields=nextPageToken,files(id,name,mimeType,md5Checksum,modifiedTime,size)"
                      "&pageSize=100",
                      GDRIVE_API_FILES, enc_q);
@@ -943,6 +948,7 @@ static esp_err_t scan_remote_folder(sync_ctx_t *ctx,
             break;
         }
     }
+    free(url);
 
     if (result == ESP_OK && subs) {
         for (size_t i = 0; i < sub_count; i++) {

@@ -37,7 +37,7 @@ typedef struct {
     const epd_font_t *font;
     int font_size_idx;      /* 0=16px, 1=20px, 2=24px (default) */
     int scroll_visual_line; /* First visible wrapped line */
-    char toast[48];
+    char toast[96];
     int64_t toast_until_us;
 } editor_state_t;
 
