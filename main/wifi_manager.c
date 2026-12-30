@@ -2,6 +2,62 @@
 
 #include <stdlib.h>
 #include <string.h>
+
+/* ==========================================================================
+ * Pure / Host-Testable Strongest-AP Selection Logic
+ * ========================================================================== */
+
+int wifi_manager_select_strongest_aps(const wifi_credential_t *creds,
+                                      int cred_count,
+                                      const wifi_scan_ap_t *scanned,
+                                      int scanned_count,
+                                      wifi_matched_ap_t *out_matched,
+                                      int max_matched)
+{
+    if (!creds || cred_count <= 0 || !scanned || scanned_count <= 0 ||
+        !out_matched || max_matched <= 0) {
+        return 0;
+    }
+
+    int limit = (cred_count < WIFI_MAX_CREDENTIALS) ? cred_count : WIFI_MAX_CREDENTIALS;
+    int matched_count = 0;
+
+    for (int c = 0; c < limit && matched_count < max_matched; c++) {
+        if (creds[c].ssid[0] == '\0') continue;
+
+        int best_idx = -1;
+        for (int a = 0; a < scanned_count; a++) {
+            if (strcmp(scanned[a].ssid, creds[c].ssid) == 0) {
+                if (best_idx < 0 || scanned[a].rssi > scanned[best_idx].rssi) {
+                    best_idx = a;
+                }
+            }
+        }
+        if (best_idx >= 0) {
+            out_matched[matched_count].cred_idx = c;
+            out_matched[matched_count].rssi = scanned[best_idx].rssi;
+            out_matched[matched_count].channel = scanned[best_idx].channel;
+            memcpy(out_matched[matched_count].bssid, scanned[best_idx].bssid, 6);
+            matched_count++;
+        }
+    }
+
+    /* Sort descending by RSSI (strongest signal first) */
+    for (int i = 0; i < matched_count - 1; i++) {
+        for (int j = i + 1; j < matched_count; j++) {
+            if (out_matched[j].rssi > out_matched[i].rssi) {
+                wifi_matched_ap_t tmp = out_matched[i];
+                out_matched[i] = out_matched[j];
+                out_matched[j] = tmp;
+            }
+        }
+    }
+
+    return matched_count;
+}
+
+#ifndef DECK_HOST_TEST
+
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -19,19 +75,11 @@ static const char *TAG = "WIFI_MGR";
 #define MAX_RETRY_PER_SSID    2
 #define NVS_NAMESPACE         "wifi_store"
 #define NVS_KEY_CREDS         "creds_blob"
-#define NVS_KEY_FAST_CONN     "fast_conn"
 
 typedef struct {
     int count;
     wifi_credential_t list[WIFI_MAX_CREDENTIALS];
 } wifi_nvs_storage_t;
-
-typedef struct {
-    char ssid[33];
-    uint8_t bssid[6];
-    uint8_t channel;
-    uint8_t valid;
-} wifi_fast_conn_info_t;
 
 static EventGroupHandle_t s_wifi_event_group = NULL;
 static esp_netif_t *s_sta_netif = NULL;
@@ -45,40 +93,6 @@ static int s_retry_count = 0;
 
 static wifi_credential_t s_credentials[WIFI_MAX_CREDENTIALS];
 static int s_num_credentials = 0;
-static wifi_fast_conn_info_t s_fast_conn = {0};
-
-static void load_fast_conn_from_nvs(void)
-{
-    nvs_handle_t handle;
-    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
-        size_t size = sizeof(s_fast_conn);
-        if (nvs_get_blob(handle, NVS_KEY_FAST_CONN, &s_fast_conn, &size) != ESP_OK || !s_fast_conn.valid) {
-            memset(&s_fast_conn, 0, sizeof(s_fast_conn));
-        }
-        nvs_close(handle);
-    }
-}
-
-static void save_fast_conn_to_nvs(const char *ssid, uint8_t channel, const uint8_t *bssid)
-{
-    if (!ssid || !bssid || channel == 0) return;
-    if (s_fast_conn.valid && strcmp(s_fast_conn.ssid, ssid) == 0 &&
-        s_fast_conn.channel == channel && memcmp(s_fast_conn.bssid, bssid, 6) == 0) {
-        return;
-    }
-    memset(&s_fast_conn, 0, sizeof(s_fast_conn));
-    strncpy(s_fast_conn.ssid, ssid, sizeof(s_fast_conn.ssid) - 1);
-    s_fast_conn.channel = channel;
-    memcpy(s_fast_conn.bssid, bssid, 6);
-    s_fast_conn.valid = 1;
-
-    nvs_handle_t handle;
-    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
-        nvs_set_blob(handle, NVS_KEY_FAST_CONN, &s_fast_conn, sizeof(s_fast_conn));
-        nvs_commit(handle);
-        nvs_close(handle);
-    }
-}
 
 static void disconnect_and_wait(void)
 {
@@ -112,11 +126,6 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base,
         s_is_connected = true;
         s_candidate_active = false;
         xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
-
-        wifi_ap_record_t ap_info;
-        if (esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK) {
-            save_fast_conn_to_nvs((char *)ap_info.ssid, ap_info.primary, ap_info.bssid);
-        }
     }
 }
 
@@ -193,7 +202,6 @@ esp_err_t wifi_manager_init(void)
     if (s_is_initialized) return ESP_OK;
 
     wifi_manager_load_credentials_from_nvs();
-    load_fast_conn_from_nvs();
 
     s_wifi_event_group = xEventGroupCreate();
     if (!s_wifi_event_group) return ESP_ERR_NO_MEM;
@@ -216,7 +224,7 @@ esp_err_t wifi_manager_init(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
 
     s_is_initialized = true;
-    ESP_LOGI(TAG, "Wi-Fi manager initialized.");
+    ESP_LOGI(TAG, "Wi-Fi manager initialized (%d saved APs).", s_num_credentials);
     return ESP_OK;
 }
 
@@ -237,12 +245,7 @@ esp_err_t wifi_manager_add_credential(const char *ssid, const char *password)
     return wifi_manager_save_credentials_to_nvs();
 }
 
-typedef struct {
-    int cred_idx;
-    int8_t rssi;
-} matched_candidate_t;
-
-static esp_err_t connect_to_candidate(int idx, uint32_t timeout_ms, bool use_fast, uint8_t fast_ch, const uint8_t *fast_bssid)
+static esp_err_t connect_to_candidate(int idx, uint32_t timeout_ms, uint8_t target_ch, const uint8_t *target_bssid)
 {
     if (idx < 0 || idx >= s_num_credentials) return ESP_ERR_INVALID_ARG;
     disconnect_and_wait();
@@ -254,10 +257,10 @@ static esp_err_t connect_to_candidate(int idx, uint32_t timeout_ms, bool use_fas
     wifi_config.sta.threshold.authmode = (s_credentials[idx].password[0] != '\0') ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     wifi_config.sta.scan_method = WIFI_FAST_SCAN;
 
-    if (use_fast && fast_ch > 0 && fast_bssid) {
-        wifi_config.sta.channel = fast_ch;
+    if (target_ch > 0 && target_bssid) {
+        wifi_config.sta.channel = target_ch;
         wifi_config.sta.bssid_set = 1;
-        memcpy(wifi_config.sta.bssid, fast_bssid, 6);
+        memcpy(wifi_config.sta.bssid, target_bssid, 6);
     }
 
     xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT | WIFI_DISCONNECTED_BIT);
@@ -287,7 +290,7 @@ static esp_err_t connect_to_candidate(int idx, uint32_t timeout_ms, bool use_fas
     return (bits & WIFI_FAIL_BIT) ? ESP_FAIL : ESP_ERR_TIMEOUT;
 }
 
-static esp_err_t wifi_manager_connect_internal(uint32_t timeout_ms, bool allow_fast_connect)
+static esp_err_t wifi_manager_connect_internal(uint32_t timeout_ms)
 {
     if (!s_is_initialized) {
         esp_err_t init_err = wifi_manager_init();
@@ -303,79 +306,73 @@ static esp_err_t wifi_manager_connect_internal(uint32_t timeout_ms, bool allow_f
     esp_err_t err = esp_wifi_start();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
 
-    if (allow_fast_connect && s_fast_conn.valid) {
-        int fast_idx = -1;
-        for (int i = 0; i < s_num_credentials; i++) {
-            if (strcmp(s_credentials[i].ssid, s_fast_conn.ssid) == 0) {
-                fast_idx = i;
-                break;
-            }
-        }
-        if (fast_idx >= 0) {
-            uint32_t fast_tmo = (timeout_ms < 3500) ? timeout_ms : 3500;
-            if (connect_to_candidate(fast_idx, fast_tmo, true, s_fast_conn.channel, s_fast_conn.bssid) == ESP_OK) {
-                return ESP_OK;
-            }
-            s_fast_conn.valid = 0;
-        }
+    /* Fast active scan across channels -> pick strongest visible registered AP */
+    wifi_scan_config_t scan_cfg;
+    memset(&scan_cfg, 0, sizeof(scan_cfg));
+    scan_cfg.show_hidden = false;
+    scan_cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    scan_cfg.scan_time.active.min = 50;
+    scan_cfg.scan_time.active.max = 100;
+
+    if (esp_wifi_scan_start(&scan_cfg, true) != ESP_OK) {
+        ESP_LOGW(TAG, "Wi-Fi scan failed.");
+        wifi_manager_disconnect();
+        return ESP_FAIL;
     }
 
     uint16_t ap_count = 0;
-    if (esp_wifi_scan_start(NULL, true) != ESP_OK) {
-        wifi_manager_disconnect();
-        return ESP_FAIL;
-    }
     esp_wifi_scan_get_ap_num(&ap_count);
     if (ap_count == 0) {
+        ESP_LOGW(TAG, "No Wi-Fi APs found in scan.");
         wifi_manager_disconnect();
-        return ESP_FAIL;
+        return ESP_ERR_NOT_FOUND;
     }
+    if (ap_count > 64) ap_count = 64;
 
     wifi_ap_record_t *ap_records = (wifi_ap_record_t *)malloc(sizeof(wifi_ap_record_t) * ap_count);
-    if (!ap_records) {
+    wifi_scan_ap_t *scan_list = (wifi_scan_ap_t *)calloc(ap_count, sizeof(wifi_scan_ap_t));
+    if (!ap_records || !scan_list) {
+        free(ap_records);
+        free(scan_list);
         wifi_manager_disconnect();
         return ESP_ERR_NO_MEM;
     }
-    esp_wifi_scan_get_ap_records(&ap_count, ap_records);
 
-    matched_candidate_t matched[WIFI_MAX_CREDENTIALS];
-    int matched_count = 0;
-    for (int c = 0; c < s_num_credentials; c++) {
-        int best_rssi = -128;
-        bool found = false;
-        for (uint16_t a = 0; a < ap_count; a++) {
-            if (strcmp((char *)ap_records[a].ssid, s_credentials[c].ssid) == 0) {
-                if (!found || ap_records[a].rssi > best_rssi) {
-                    best_rssi = ap_records[a].rssi;
-                    found = true;
-                }
-            }
-        }
-        if (found) {
-            matched[matched_count].cred_idx = c;
-            matched[matched_count].rssi = (int8_t)best_rssi;
-            matched_count++;
-        }
+    esp_wifi_scan_get_ap_records(&ap_count, ap_records);
+    for (uint16_t i = 0; i < ap_count; i++) {
+        memcpy(scan_list[i].ssid, ap_records[i].ssid, 32);
+        scan_list[i].ssid[32] = '\0';
+        memcpy(scan_list[i].bssid, ap_records[i].bssid, 6);
+        scan_list[i].channel = ap_records[i].primary;
+        scan_list[i].rssi = ap_records[i].rssi;
     }
     free(ap_records);
 
+    wifi_matched_ap_t matched[WIFI_MAX_CREDENTIALS];
+    int matched_count = wifi_manager_select_strongest_aps(
+        s_credentials, s_num_credentials, scan_list, (int)ap_count,
+        matched, WIFI_MAX_CREDENTIALS);
+    free(scan_list);
+
     if (matched_count == 0) {
+        ESP_LOGW(TAG, "None of %d saved AP(s) found among %u scanned AP(s).",
+                 s_num_credentials, (unsigned)ap_count);
         wifi_manager_disconnect();
-        return ESP_FAIL;
+        return ESP_ERR_NOT_FOUND;
     }
 
-    for (int i = 0; i < matched_count - 1; i++) {
-        for (int j = i + 1; j < matched_count; j++) {
-            if (matched[j].rssi > matched[i].rssi) {
-                matched_candidate_t tmp = matched[i];
-                matched[i] = matched[j];
-                matched[j] = tmp;
-            }
-        }
-    }
+    ESP_LOGI(TAG, "Matched %d/%d saved AP(s) (scanned %u); strongest='%s' RSSI=%d ch=%u",
+             matched_count, s_num_credentials, (unsigned)ap_count,
+             s_credentials[matched[0].cred_idx].ssid,
+             (int)matched[0].rssi, (unsigned)matched[0].channel);
 
     for (int m = 0; m < matched_count; m++) {
-        if (connect_to_candidate(matched[m].cred_idx, timeout_ms, false, 0, NULL) == ESP_OK) {
+        ESP_LOGI(TAG, "Connecting [%d/%d] '%s' (RSSI=%d, ch=%u)...",
+                 m + 1, matched_count,
+                 s_credentials[matched[m].cred_idx].ssid,
+                 (int)matched[m].rssi, (unsigned)matched[m].channel);
+        if (connect_to_candidate(matched[m].cred_idx, timeout_ms,
+                                 matched[m].channel, matched[m].bssid) == ESP_OK) {
             return ESP_OK;
         }
     }
@@ -386,13 +383,13 @@ static esp_err_t wifi_manager_connect_internal(uint32_t timeout_ms, bool allow_f
 
 esp_err_t wifi_manager_connect(uint32_t timeout_ms)
 {
-    return wifi_manager_connect_internal(timeout_ms, true);
+    return wifi_manager_connect_internal(timeout_ms);
 }
 
 bool wifi_manager_connect_strongest(int timeout_ms)
 {
     uint32_t tmo = (timeout_ms > 0) ? (uint32_t)timeout_ms : 6000;
-    return (wifi_manager_connect_internal(tmo, false) == ESP_OK);
+    return (wifi_manager_connect_internal(tmo) == ESP_OK);
 }
 
 esp_err_t wifi_manager_disconnect(void)
@@ -437,3 +434,5 @@ bool wifi_manager_is_connected(void)
 {
     return s_is_connected;
 }
+
+#endif /* !DECK_HOST_TEST */

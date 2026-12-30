@@ -14,7 +14,7 @@ Waveshare **ESP32-S3-ePaper-3.97**（800×480 SSD1677 / 16MB Flash / 8MB Octal P
   - Direct 非同期 NimBLE HOGP GATT クライアントによる ZMK ペアリング・NVS ボンド永続化・自動再接続（Report Map パーサで NKRO/Boot キーボード ID を自動判別）
   - **ZMK NKRO**（標準 15 バイト / 拡張 21 バイト `LANG1`/`LANG2`）および Boot 6KRO 自動判別、US 配列対応
   - **英数 (`EN`) / ひらがな (`かな`) / カタカナ (`カナ`)** リアルタイムローマ字変換エンジン（促音・撥音 `nn`/`n'`・和文句読点・Markdown 記号パススルー対応）
-  - PSRAM 上の UTF-8 対応 **Gap Buffer + Undo/Redo (128 ステップ)**、3 バッファ非同期 Partial Refresh、SD 自動保存（5 秒デバウンス）
+  - PSRAM 上の UTF-8 対応 **Gap Buffer + Undo/Redo (128 ステップ)**、3 バッファ非同期 Partial Refresh（編集中は自動全体再描画なし・書き出しのリズム優先、必要時のみ `BOOT` ボタン／`Ctrl+L` で手動フルリフレッシュ）、SD 自動保存（5 秒デバウンス）
   - ロータリーボタン & キーボード両対応のノート一覧・ファイル管理 UI（最終更新日時表示・降順ソート固定、英数リネーム、最大 4 階層のフォルダ作成／改名／移動／空フォルダ削除）
   - 縦横全画面共通で BLE・バッテリー状態をタイトル行右上に配置（縦画面では自動省略表示）
 - **Phase 3（完了）: テキストリーダー & Markdown (`.md`) レンダリング (`md4c`)**
@@ -22,9 +22,9 @@ Waveshare **ESP32-S3-ePaper-3.97**（800×480 SSD1677 / 16MB Flash / 8MB Octal P
   - **日本語禁則処理**（行頭禁則・行末禁則）＋ 英文ワードラップ ＋ 見出し孤立防止ページネーション
   - `/sdcard/.meta/bookmarks.json` によるパーミル（0〜1000）読書位置保存（縦横回転・フォントサイズ変更しても同じ位置を復元）
   - キーボード未接続時は **本体 3 方向ロータリーボタン単体** で電子書籍リーダーとして完結
-- **Phase 4（完了）: オンデマンド Wi-Fi & Gemini API 漢字変換**
-  - SoftAP 設定ポータル（`ESPresso-Deck-Setup` / `http://192.168.4.1`）で Wi-Fi・Gemini API キー・モデル（デフォルト **`gemini-3.8-flash`**、`gemini-helium` 切替可）・Google OAuth `token.json`・Google Drive フォルダ設定を NVS に保存（ロータリー `UP` を押しながら起動、または `Ctrl+Shift+W`）
-  - 通常執筆・閲覧時は Wi-Fi RF を完全停止し、漢字変換時のみ Fast Connect でオンデマンド接続 → SNTP 時刻合わせ → 変換完了後に即切断
+- **Phase 4（完了）: オンデマンド Wi-Fi（5 AP 最強 RSSI 自動選択）& Gemini API 漢字変換**
+  - SoftAP 設定ポータル（`ESPresso-Deck-Setup` / `http://192.168.4.1`）で **最大 5 つの Wi-Fi AP**・Gemini API キー・モデル（デフォルト **`gemini-3.8-flash`**、`gemini-helium` 切替可）・Google OAuth `token.json`・Google Drive フォルダ設定を NVS に保存（ロータリー `UP` を押しながら起動、または `Ctrl+Shift+W`）
+  - 通常執筆・閲覧時は Wi-Fi RF を完全停止し、通信時のみ周辺 AP を高速スキャン → 登録済み（最大 5 件）の中で **最も電波強度（RSSI）が高い AP のチャンネル／BSSID へ直接接続** → SNTP 時刻合わせ → 完了後に即切断
   - カーソル段落変換 (`Ctrl+Shift+K`) および文書全体の段落・見出し境界チャンク変換 (`Ctrl+K`)、Markdown 記法保持プロンプト、変換前の `/sdcard/.history/*.bak` 自動バックアップ、変換直後の確定 (`Enter`) / ロールバック (`Esc` / `Ctrl+Z`) 確認 UI
 - **Phase 5（完了）: Google Drive 任意ディレクトリ 3-Way 双方向同期 & スリープ運用**
   - `ESPresso` 踏襲の Refresh Token 方式（[tools/generate_token.py](tools/generate_token.py) で `drive` スコープの `token.json` を生成し Web ポータルから登録）
@@ -47,7 +47,7 @@ Waveshare **ESP32-S3-ePaper-3.97**（800×480 SSD1677 / 16MB Flash / 8MB Octal P
 | `Ctrl+Shift+W`（または起動時ロータリー `UP`） | SoftAP 設定ポータル起動 (`ESPresso-Deck-Setup`) |
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo（変換直後の確認時はロールバック） |
 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | フォントサイズ切替 (16px / 20px / 24px + SRAM L1 更新) |
-| `Ctrl+R` / `Ctrl+L` | 画面回転 (横 800×480 ↔ 縦 480×800) / Full Refresh |
+| `Ctrl+R` / `Ctrl+L`（または本体 `BOOT` ボタン） | 画面回転 (横 800×480 ↔ 縦 480×800) / 手動 Full Refresh |
 | `Ctrl+B` / `Ctrl+Shift+B` | BLE スキャン開始 / ボンド全消去＆再スキャン |
 
 ### ノート一覧（最終更新日時の降順ソート固定・最大 4 階層）
@@ -147,7 +147,7 @@ gcc -O2 -Wall -Wextra -Werror -DEPDF_HOST_TEST -DDECK_HOST_TEST -Imain -I/usr/in
 
 gcc -O2 -Wall -Wextra -Werror -DEPDF_HOST_TEST -DDECK_HOST_TEST -DMD4C_USE_UTF8 \
     -Imain -Icomponents/md4c \
-    tests/host/test_file_manager.c main/sd_storage.c main/editor_ui.c main/doc_buffer.c \
+    tests/host/test_file_manager.c main/sd_storage.c main/wifi_manager.c main/editor_ui.c main/doc_buffer.c \
     main/jp_input.c main/reader_engine.c components/md4c/md4c.c \
     main/epd_jp_font.c main/epd_gfx.c \
     -o tests/host/build/test_file_manager

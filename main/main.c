@@ -89,6 +89,7 @@ static SemaphoreHandle_t s_fb_mutex = NULL;
 static TaskHandle_t s_epd_task_handle = NULL;
 static volatile bool s_frame_pending = false;
 static volatile bool s_frame_force_full = false;
+static volatile bool s_frame_allow_auto_full = true;
 static volatile bool s_epd_task_stop = false;
 
 static editor_state_t s_editor;
@@ -180,9 +181,11 @@ static void epd_render_task(void *arg)
         if (!s_frame_pending) continue;
 
         bool force_full = false;
+        bool allow_auto_full = true;
         if (xSemaphoreTake(s_fb_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
             memcpy(s_tx_fb, s_shared_fb, EPD_3IN97_FRAME_BUFFER_SIZE);
             force_full = s_frame_force_full;
+            allow_auto_full = s_frame_allow_auto_full;
             s_frame_pending = false;
             s_frame_force_full = false;
             xSemaphoreGive(s_fb_mutex);
@@ -190,7 +193,7 @@ static void epd_render_task(void *arg)
             continue;
         }
 
-        epd_3in97_display_frame(s_tx_fb, !force_full);
+        epd_3in97_display_frame_ex(s_tx_fb, !force_full, allow_auto_full);
     }
     vTaskDelete(NULL);
 }
@@ -200,6 +203,7 @@ static void submit_frame(bool force_full)
     if (xSemaphoreTake(s_fb_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
         memcpy(s_shared_fb, s_draw_fb, EPD_3IN97_FRAME_BUFFER_SIZE);
         s_frame_pending = true;
+        s_frame_allow_auto_full = (s_view != APP_VIEW_EDITOR);
         if (force_full) s_frame_force_full = true;
         xSemaphoreGive(s_fb_mutex);
         if (s_epd_task_handle) {
@@ -903,7 +907,7 @@ static void run_gemini_conversion_impl(void *arg)
 
     s_overlay = OVERLAY_GEMINI_CONFIRM;
     editor_set_toast(&s_editor, "", 0, 0);
-    render_ui(true);
+    render_ui(false);
 }
 
 static void run_gemini_conversion(bool whole_document)
@@ -1027,7 +1031,7 @@ static void run_gdrive_sync_impl(void *arg)
             set_sync_banner(msg, 4000000LL);
         }
     }
-    render_ui(true);
+    render_ui(s_view != APP_VIEW_EDITOR);
 }
 
 static void run_gdrive_sync(void)
@@ -1822,7 +1826,6 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
             clear_kanji_rollback();
             editor_set_toast(&s_editor, "変換を取り消しました", esp_timer_get_time(), 2200000LL);
             *out_need_render = true;
-            *out_force_full = true;
             return;
         }
         if (evt->key == KBD_KEY_ENTER) {

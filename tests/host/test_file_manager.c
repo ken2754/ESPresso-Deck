@@ -11,6 +11,7 @@
 #include "epd_jp_font.h"
 #include "reader_engine.h"
 #include "sd_storage.h"
+#include "wifi_manager.h"
 
 static uint8_t *load_file(const char *path, size_t *out_sz)
 {
@@ -268,6 +269,54 @@ static void test_top_status_and_portrait_landscape_renders(void)
     printf("[PASS] Top-right status bar & Portrait/Landscape Editor/Reader rendering\n");
 }
 
+static void test_wifi_strongest_ap_selection(void)
+{
+    wifi_credential_t creds[WIFI_MAX_CREDENTIALS];
+    memset(creds, 0, sizeof(creds));
+    strcpy(creds[0].ssid, "HomeAP");     strcpy(creds[0].password, "pw0");
+    strcpy(creds[1].ssid, "OfficeAP");   strcpy(creds[1].password, "pw1");
+    strcpy(creds[2].ssid, "CafeAP");     strcpy(creds[2].password, "pw2");
+    strcpy(creds[3].ssid, "PhoneHotsp"); strcpy(creds[3].password, "pw3");
+    strcpy(creds[4].ssid, "TravelAP");   strcpy(creds[4].password, "pw4");
+
+    wifi_scan_ap_t scanned[6] = {
+        { .ssid = "NeighborStrong", .bssid = {1,1,1,1,1,1}, .channel = 1,  .rssi = -30 }, /* Unregistered */
+        { .ssid = "HomeAP",         .bssid = {2,2,2,2,2,1}, .channel = 6,  .rssi = -78 }, /* Weak mesh node */
+        { .ssid = "PhoneHotsp",     .bssid = {4,4,4,4,4,4}, .channel = 11, .rssi = -42 }, /* Strongest registered */
+        { .ssid = "HomeAP",         .bssid = {2,2,2,2,2,9}, .channel = 1,  .rssi = -55 }, /* Stronger mesh node */
+        { .ssid = "TravelAP",       .bssid = {5,5,5,5,5,5}, .channel = 3,  .rssi = -68 },
+        { .ssid = "UnknownFree",    .bssid = {9,9,9,9,9,9}, .channel = 9,  .rssi = -25 },
+    };
+
+    wifi_matched_ap_t matched[WIFI_MAX_CREDENTIALS];
+    int cnt = wifi_manager_select_strongest_aps(creds, 5, scanned, 6, matched, WIFI_MAX_CREDENTIALS);
+    assert(cnt == 3);
+
+    /* #1: PhoneHotsp (cred 3, -42 dBm, ch 11) */
+    assert(matched[0].cred_idx == 3);
+    assert(matched[0].rssi == -42);
+    assert(matched[0].channel == 11);
+
+    /* #2: HomeAP strongest BSSID (cred 0, -55 dBm, ch 1, bssid[5]==9) */
+    assert(matched[1].cred_idx == 0);
+    assert(matched[1].rssi == -55);
+    assert(matched[1].channel == 1);
+    assert(matched[1].bssid[5] == 9);
+
+    /* #3: TravelAP (cred 4, -68 dBm, ch 3) */
+    assert(matched[2].cred_idx == 4);
+    assert(matched[2].rssi == -68);
+    assert(matched[2].channel == 3);
+
+    /* Zero matches -> returns 0 immediately */
+    wifi_scan_ap_t none_scanned[1] = {
+        { .ssid = "OtherAP", .bssid = {7,7,7,7,7,7}, .channel = 6, .rssi = -40 },
+    };
+    assert(wifi_manager_select_strongest_aps(creds, 5, none_scanned, 1, matched, WIFI_MAX_CREDENTIALS) == 0);
+
+    printf("[PASS] Wi-Fi 5-AP strongest-RSSI & best-BSSID selection\n");
+}
+
 int main(int argc, char **argv)
 {
     const char *font_path = (argc > 1) ? argv[1] : "main/jp_fonts.bin";
@@ -280,6 +329,7 @@ int main(int argc, char **argv)
     test_sort_mtime_desc();
     test_posix_folder_and_file_ops();
     test_top_status_and_portrait_landscape_renders();
+    test_wifi_strongest_ap_selection();
 
     epd_jp_font_deinit();
     free(fbuf);

@@ -307,7 +307,8 @@ static esp_err_t epd_3in97_display_frame_unlocked(const uint8_t *buffer, bool is
         CHECK_ERR(epd_setup_panel());
     }
 
-    bool is_full = (!is_partial) || (s_refresh_count >= s_full_refresh_interval);
+    bool is_full = (!is_partial) ||
+                   (increment_count && s_full_refresh_interval > 0 && s_refresh_count >= s_full_refresh_interval);
 
     if (is_full) {
         ESP_LOGI(TAG, "EPD Full Refresh (prev_count=%d -> 0)", s_refresh_count);

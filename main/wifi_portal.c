@@ -176,9 +176,39 @@ static bool extract_form_field(const char *body, const char *key, char *out, siz
     return false;
 }
 
+static void html_escape(const char *src, char *dst, size_t dst_cap)
+{
+    if (!dst || dst_cap == 0) return;
+    dst[0] = '\0';
+    if (!src) return;
+    size_t d = 0;
+    for (size_t i = 0; src[i] != '\0'; i++) {
+        const char *rep = NULL;
+        switch (src[i]) {
+            case '&':  rep = "&amp;";  break;
+            case '<':  rep = "&lt;";   break;
+            case '>':  rep = "&gt;";   break;
+            case '"':  rep = "&quot;"; break;
+            case '\'': rep = "&#39;";  break;
+            default:   break;
+        }
+        if (rep) {
+            size_t rlen = strlen(rep);
+            if (d + rlen >= dst_cap) break;
+            memcpy(dst + d, rep, rlen);
+            d += rlen;
+        } else {
+            if (d + 1 >= dst_cap) break;
+            dst[d++] = src[i];
+        }
+    }
+    dst[d] = '\0';
+}
+
 static esp_err_t portal_get_handler(httpd_req_t *req)
 {
     char tz[48] = {0}, gmodel[64] = {0}, gdir[128] = {0}, gkey[128] = {0};
+    char tz_esc[96], gmodel_esc[128], gdir_esc[256];
     int sleep_min = 15;
     get_timezone(tz, sizeof(tz));
     get_gemini_model(gmodel, sizeof(gmodel));
@@ -187,42 +217,73 @@ static esp_err_t portal_get_handler(httpd_req_t *req)
     bool has_gkey = (get_gemini_api_key(gkey, sizeof(gkey)) == ESP_OK && gkey[0] != '\0');
     bool has_tok = has_google_token_json();
 
+    html_escape(tz, tz_esc, sizeof(tz_esc));
+    html_escape(gmodel, gmodel_esc, sizeof(gmodel_esc));
+    html_escape(gdir, gdir_esc, sizeof(gdir_esc));
+
     const wifi_credential_t *creds = NULL;
     int ncreds = wifi_manager_get_credentials(&creds);
-    const char *ssid0 = (ncreds > 0) ? creds[0].ssid : "";
 
-    char *html = (char *)calloc(1, 4096);
+    const size_t html_cap = 8192;
+    char *html = (char *)calloc(1, html_cap);
     if (!html) return ESP_ERR_NO_MEM;
 
-    snprintf(html, 4096,
-             "<!doctype html><html><head><meta charset='utf-8'>"
-             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-             "<title>ESPresso-Deck Setup</title>"
-             "<style>body{font-family:sans-serif;max-width:520px;margin:20px auto;padding:0 14px}"
-             "label{display:block;margin-top:12px;font-weight:bold}"
-             "input,textarea,select{width:100%%;padding:8px;box-sizing:border-box;margin-top:4px}"
-             "button{margin-top:18px;padding:12px;width:100%%;font-size:16px;background:#111;color:#fff;border:0}</style>"
-             "</head><body><h2>ESPresso-Deck Setup</h2>"
-             "<form method='POST' action='/save'>"
-             "<label>Wi-Fi SSID (Add / Update)</label><input name='ssid' value='%s'>"
-             "<label>Wi-Fi Password</label><input name='pass' type='password' placeholder='Leave blank to keep'>"
-             "<label>Gemini API Key (%s)</label><input name='gemini_key' type='password' placeholder='Leave blank to keep'>"
-             "<label>Gemini Model</label>"
-             "<input name='gemini_model' value='%s' placeholder='gemini-3.8-flash / gemini-helium'>"
-             "<label>Google Drive Folder (ID / URL / Name)</label><input name='gdrive_dir' value='%s' placeholder='Folder ID, Drive URL, or folder name'>"
-             "<label>Google OAuth token.json (%s)</label>"
-             "<textarea name='g_token' rows='4' placeholder='Paste token.json from tools/generate_token.py (leave blank to keep)'></textarea>"
-             "<label>Timezone</label><input name='tz' value='%s'>"
-             "<label>Auto Sleep (min, 0=off)</label><input name='sleep_min' type='number' value='%d'>"
-             "<button type='submit'>Save & Reboot</button>"
-             "</form></body></html>",
-             ssid0,
-             has_gkey ? "Configured" : "Not Set",
-             gmodel,
-             gdir,
-             has_tok ? "Configured" : "Not Set",
-             tz,
-             sleep_min);
+    size_t pos = 0;
+    int wr = snprintf(
+        html + pos, html_cap - pos,
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>ESPresso-Deck Setup</title>"
+        "<style>body{font-family:sans-serif;max-width:560px;margin:20px auto;padding:0 14px}"
+        "label{display:block;margin-top:12px;font-weight:bold}"
+        ".hint{font-size:12px;color:#555;margin:4px 0 8px}"
+        ".ap-row{display:flex;gap:8px;margin-top:6px}.ap-row input{flex:1}"
+        "input,textarea,select{width:100%%;padding:8px;box-sizing:border-box;margin-top:4px}"
+        "button{margin-top:18px;padding:12px;width:100%%;font-size:16px;background:#111;color:#fff;border:0}</style>"
+        "</head><body><h2>ESPresso-Deck Setup</h2>"
+        "<form method='POST' action='/save'>"
+        "<label>Wi-Fi APs (up to %d; auto-selects strongest RSSI)</label>"
+        "<div class='hint'>Clear SSID to remove a slot. Leave password blank to keep saved password.</div>",
+        WIFI_MAX_CREDENTIALS);
+    if (wr > 0) pos += ((size_t)wr < html_cap - pos) ? (size_t)wr : (html_cap - pos - 1);
+
+    for (int i = 0; i < WIFI_MAX_CREDENTIALS && pos + 256 < html_cap; i++) {
+        char ssid_esc[128] = {0};
+        bool has_saved = (i < ncreds && creds && creds[i].ssid[0] != '\0');
+        if (has_saved) {
+            html_escape(creds[i].ssid, ssid_esc, sizeof(ssid_esc));
+        }
+        const char *pw_ph = (has_saved && creds[i].password[0] != '\0')
+                                ? "Saved (blank to keep)"
+                                : "Password";
+        wr = snprintf(
+            html + pos, html_cap - pos,
+            "<div class='ap-row'>"
+            "<input name='ssid_%d' value='%s' placeholder='SSID #%d'>"
+            "<input name='pass_%d' type='password' placeholder='%s'>"
+            "</div>",
+            i, ssid_esc, i + 1, i, pw_ph);
+        if (wr > 0) pos += ((size_t)wr < html_cap - pos) ? (size_t)wr : (html_cap - pos - 1);
+    }
+
+    snprintf(
+        html + pos, html_cap - pos,
+        "<label>Gemini API Key (%s)</label><input name='gemini_key' type='password' placeholder='Leave blank to keep'>"
+        "<label>Gemini Model</label>"
+        "<input name='gemini_model' value='%s' placeholder='gemini-3.8-flash / gemini-helium'>"
+        "<label>Google Drive Folder (ID / URL / Name)</label><input name='gdrive_dir' value='%s' placeholder='Folder ID, Drive URL, or folder name'>"
+        "<label>Google OAuth token.json (%s)</label>"
+        "<textarea name='g_token' rows='4' placeholder='Paste token.json from tools/generate_token.py (leave blank to keep)'></textarea>"
+        "<label>Timezone</label><input name='tz' value='%s'>"
+        "<label>Auto Sleep (min, 0=off)</label><input name='sleep_min' type='number' value='%d'>"
+        "<button type='submit'>Save &amp; Reboot</button>"
+        "</form></body></html>",
+        has_gkey ? "Configured" : "Not Set",
+        gmodel_esc,
+        gdir_esc,
+        has_tok ? "Configured" : "Not Set",
+        tz_esc,
+        sleep_min);
 
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     esp_err_t err = httpd_resp_send(req, html, HTTPD_RESP_USE_STRLEN);
@@ -233,7 +294,7 @@ static esp_err_t portal_get_handler(httpd_req_t *req)
 static esp_err_t portal_post_save_handler(httpd_req_t *req)
 {
     int total_len = req->content_len;
-    if (total_len <= 0 || total_len > 6144) {
+    if (total_len <= 0 || total_len > 8192) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid body length");
         return ESP_FAIL;
     }
@@ -252,13 +313,72 @@ static esp_err_t portal_post_save_handler(httpd_req_t *req)
     }
     body[received] = '\0';
 
-    char ssid[64], pass[65], gkey[128], gmodel[64], gdir[128], tz[48], sleep_s[16];
+    /* Snapshot current Wi-Fi credentials so blank passwords keep existing values */
+    wifi_credential_t old_creds[WIFI_MAX_CREDENTIALS];
+    memset(old_creds, 0, sizeof(old_creds));
+    const wifi_credential_t *cur_ptr = NULL;
+    int old_count = wifi_manager_get_credentials(&cur_ptr);
+    if (old_count > WIFI_MAX_CREDENTIALS) old_count = WIFI_MAX_CREDENTIALS;
+    if (old_count > 0 && cur_ptr) {
+        memcpy(old_creds, cur_ptr, (size_t)old_count * sizeof(wifi_credential_t));
+    }
+
+    wifi_credential_t new_creds[WIFI_MAX_CREDENTIALS];
+    memset(new_creds, 0, sizeof(new_creds));
+    int new_count = 0;
+    bool has_slot_fields = false;
+
+    for (int i = 0; i < WIFI_MAX_CREDENTIALS; i++) {
+        char skey[16], pkey[16];
+        char ssid_v[33] = {0}, pass_v[65] = {0};
+        snprintf(skey, sizeof(skey), "ssid_%d", i);
+        snprintf(pkey, sizeof(pkey), "pass_%d", i);
+
+        bool got_s = extract_form_field(body, skey, ssid_v, sizeof(ssid_v));
+        if (got_s) has_slot_fields = true;
+        extract_form_field(body, pkey, pass_v, sizeof(pass_v));
+
+        if (!got_s || ssid_v[0] == '\0') continue;
+
+        /* Deduplicate identical SSIDs */
+        bool dup = false;
+        for (int j = 0; j < new_count; j++) {
+            if (strcmp(new_creds[j].ssid, ssid_v) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup || new_count >= WIFI_MAX_CREDENTIALS) continue;
+
+        /* Preserve previous password if password input left blank for an existing SSID */
+        if (pass_v[0] == '\0') {
+            for (int k = 0; k < old_count; k++) {
+                if (strcmp(old_creds[k].ssid, ssid_v) == 0) {
+                    memcpy(pass_v, old_creds[k].password, sizeof(pass_v));
+                    break;
+                }
+            }
+        }
+
+        memcpy(new_creds[new_count].ssid, ssid_v, sizeof(new_creds[new_count].ssid));
+        memcpy(new_creds[new_count].password, pass_v, sizeof(new_creds[new_count].password));
+        new_count++;
+    }
+
+    if (has_slot_fields) {
+        wifi_manager_set_all_credentials(new_creds, new_count);
+    } else {
+        /* Fallback for legacy single-SSID submission */
+        char ssid[64] = {0}, pass[65] = {0};
+        if (extract_form_field(body, "ssid", ssid, sizeof(ssid)) && ssid[0] != '\0') {
+            extract_form_field(body, "pass", pass, sizeof(pass));
+            wifi_manager_add_credential(ssid, pass);
+        }
+    }
+
+    char gkey[128], gmodel[64], gdir[128], tz[48], sleep_s[16];
     char *gtok = (char *)calloc(1, 2560);
 
-    if (extract_form_field(body, "ssid", ssid, sizeof(ssid)) && ssid[0] != '\0') {
-        extract_form_field(body, "pass", pass, sizeof(pass));
-        wifi_manager_add_credential(ssid, pass);
-    }
     if (extract_form_field(body, "gemini_key", gkey, sizeof(gkey)) && gkey[0] != '\0') {
         set_gemini_api_key(gkey);
     }
