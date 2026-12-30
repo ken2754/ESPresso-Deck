@@ -520,7 +520,7 @@ static int file_list_prefix_rows(void)
     if (s_in_trash_view) return 1;
     int rows = 0;
     if (has_kbd()) rows++;                       /* [+] New Note (BLE keyboard only) */
-    if (file_list_today_row() >= 0) rows++;      /* [TODAY] TODAY.md (root only) */
+    if (file_list_today_row() >= 0) rows++;      /* TODAY.md (root only) */
     if (s_current_rel_dir[0] != '\0') rows++;    /* [..] Parent folder */
     return rows;
 }
@@ -1139,7 +1139,7 @@ static void render_file_list_view(const char *ble_status, int bat_pct, bool is_c
                     }
                     if (name_max_w > 24) {
                         epd_gfx_draw_text_truncated(s_draw_fb, 18, y + 3, name_max_w,
-                                                    "[TODAY] TODAY.md", f20, fg);
+                                                    TODAY_DOC_NAME, f20, fg);
                     }
                 } else if (i == parent_row) {
                     epd_gfx_draw_text_truncated(s_draw_fb, 18, y + 3, w - 36,
@@ -1665,6 +1665,158 @@ static void run_all_sync(void)
     run_sync(SYNC_MODE_ALL);
 }
 
+/* ---------- #TODO -> Google Tasks One-Way Push (On-Demand Wi-Fi) ---------- */
+
+static void todo_push_status_notify(const char *msg, int64_t duration_us)
+{
+    if (s_view == APP_VIEW_EDITOR) {
+        editor_set_toast(&s_editor, msg, esp_timer_get_time(), duration_us);
+    } else {
+        show_banner("Google Tasks 送信", msg, duration_us);
+    }
+}
+
+static void todo_push_progress_cb(const char *status_line, void *user_ctx)
+{
+    (void)user_ctx;
+    if (status_line && status_line[0]) {
+        todo_push_status_notify(status_line, 30000000LL);
+        render_ui(false);
+    }
+}
+
+static void run_push_todos_impl(void *arg)
+{
+    (void)arg;
+    s_overlay = OVERLAY_NONE;
+    clear_kanji_rollback();
+
+    if (!sd_storage_is_mounted()) {
+        todo_push_status_notify("SD未マウント: 送信できません", 3000000LL);
+        render_ui(false);
+        return;
+    }
+    if (!has_google_token_json()) {
+        todo_push_status_notify("Google OAuth未設定 (設定ポータルでtoken.json登録)", 4000000LL);
+        render_ui(false);
+        return;
+    }
+    if (s_in_trash_view || s_is_today_doc || s_editor.full_path[0] == '\0') {
+        todo_push_status_notify("通常ノートを開いた状態で実行してください", 3000000LL);
+        render_ui(false);
+        return;
+    }
+
+    if (s_view == APP_VIEW_EDITOR) {
+        char tail[32];
+        size_t tn = jp_input_flush(&s_editor.jp, false, tail, sizeof(tail));
+        if (tn > 0) doc_buf_insert(&s_editor.doc, tail, tn);
+        if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
+    }
+
+    size_t orig_len = 0;
+    char *orig_all = doc_buf_extract_all(&s_editor.doc, &orig_len);
+    if (!orig_all || orig_len == 0) {
+        free(orig_all);
+        todo_push_status_notify("#TODO に対象項目がありません", 2500000LL);
+        render_ui(false);
+        return;
+    }
+
+    if (today_extract_todos_from_markdown(orig_all, orig_len, time(NULL), NULL, 0) == 0) {
+        free(orig_all);
+        todo_push_status_notify("#TODO に対象項目がありません", 2500000LL);
+        render_ui(false);
+        return;
+    }
+
+    /* Safety backup before removing pushed #TODO lines */
+    save_history_backup(orig_all, orig_len);
+
+    todo_push_status_notify("Wi-Fi 接続中...", 30000000LL);
+    render_ui(false);
+
+    if (wifi_manager_connect(10000) != ESP_OK) {
+        free(orig_all);
+        todo_push_status_notify("Wi-Fi 接続失敗 (設定ポータルを確認)", 3500000LL);
+        render_ui(false);
+        return;
+    }
+
+    sntp_sync_init();
+
+    char tlist[64] = {0}, caln[64] = {0};
+    get_task_list_name(tlist, sizeof(tlist));
+    get_cal_name(caln, sizeof(caln));
+
+    char *updated_md = NULL;
+    size_t updated_len = 0;
+    today_todo_push_summary_t psum;
+    memset(&psum, 0, sizeof(psum));
+
+    today_push_todos_from_markdown(orig_all, orig_len, tlist,
+                                   todo_push_progress_cb, NULL,
+                                   &updated_md, &updated_len, &psum);
+    free(orig_all);
+
+    bool today_refreshed = false;
+    if (psum.pushed_count > 0 && updated_md) {
+        size_t prev_cursor = doc_buf_cursor(&s_editor.doc);
+        doc_buf_load(&s_editor.doc, updated_md, updated_len);
+        doc_buf_move_to(&s_editor.doc, (prev_cursor <= updated_len) ? prev_cursor : updated_len);
+        save_current_document(false);
+
+        if (s_view == APP_VIEW_READER) {
+            int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
+            relayout_reader(pm);
+        }
+
+        /* Refresh TODAY.md in the same Wi-Fi session so newly pushed tasks appear immediately */
+        today_sync_summary_t tsum;
+        memset(&tsum, 0, sizeof(tsum));
+        today_refreshed = today_sync_run(tlist, caln, todo_push_progress_cb, NULL, &tsum);
+    }
+    free(updated_md);
+
+    google_http_close_client();
+    wifi_manager_disconnect();
+
+    if (today_refreshed) {
+        today_state_load_file(TODAY_STATE_PATH, &s_today_state);
+        time_t now_t = time(NULL);
+        if (now_t >= 1700000000) {
+            nvs_handle_t h;
+            if (nvs_open(NVS_STATE_NS, NVS_READWRITE, &h) == ESP_OK) {
+                nvs_set_i64(h, NVS_KEY_LAST_SYNC, (int64_t)now_t);
+                nvs_commit(h);
+                nvs_close(h);
+            }
+        }
+    }
+    if (psum.pushed_count > 0) {
+        refresh_file_list();
+    }
+
+    char banner[160] = {0};
+    if (psum.pushed_count > 0 && psum.error_count == 0) {
+        snprintf(banner, sizeof(banner), "TODO %d件をGoogleTasksへ送信しました", psum.pushed_count);
+    } else if (psum.pushed_count > 0) {
+        snprintf(banner, sizeof(banner), "TODO %d/%d件送信 (失敗%d件)",
+                 psum.pushed_count, psum.found_count, psum.error_count);
+    } else {
+        snprintf(banner, sizeof(banner), "TODO送信失敗: %.80s",
+                 psum.error_msg[0] ? psum.error_msg : "通信エラー");
+    }
+
+    todo_push_status_notify(banner, 4000000LL);
+    render_ui(s_view != APP_VIEW_EDITOR);
+}
+
+static void run_push_todos(void)
+{
+    run_on_net_worker(run_push_todos_impl, NULL);
+}
+
 /* ---------- Session Persistence & Sleep Splash Screen ---------- */
 
 static void save_session_state(app_view_t restore_view)
@@ -1886,6 +2038,154 @@ static void launch_setup_portal(void)
     esp_restart();
 }
 
+static void configure_deep_sleep_wakeup_and_start(void)
+{
+    rtc_gpio_isolate(GPIO_ROTARY_UP);
+    rtc_gpio_isolate(GPIO_ROTARY_PUSH);
+    rtc_gpio_isolate(GPIO_ROTARY_DOWN);
+
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    rtc_gpio_init(GPIO_BOOT_BUTTON);
+    rtc_gpio_set_direction(GPIO_BOOT_BUTTON, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pullup_en(GPIO_BOOT_BUTTON);
+    rtc_gpio_pulldown_dis(GPIO_BOOT_BUTTON);
+    esp_sleep_enable_ext0_wakeup(GPIO_BOOT_BUTTON, 0);
+
+    uint64_t sec_to_3am = today_seconds_until_next_3am(time(NULL));
+    if (sec_to_3am > 0) {
+        esp_sleep_enable_timer_wakeup(sec_to_3am * 1000000ULL);
+        ESP_LOGI(TAG, "Armed daily 03:00 AM wakeup timer (%llu sec)",
+                 (unsigned long long)sec_to_3am);
+    }
+
+    esp_deep_sleep_start();
+}
+
+typedef struct {
+    bool drive_ok;
+    bool today_ok;
+} scheduled_3am_sync_result_t;
+
+static void scheduled_3am_sync_worker_fn(void *arg)
+{
+    scheduled_3am_sync_result_t *res = (scheduled_3am_sync_result_t *)arg;
+    if (!res) return;
+    res->drive_ok = false;
+    res->today_ok = false;
+
+    if (wifi_manager_connect(15000) != ESP_OK) {
+        ESP_LOGW(TAG, "03:00 AM auto-sync: Wi-Fi connect failed");
+        wifi_manager_deinit();
+        return;
+    }
+
+    sntp_sync_init();
+
+    gdrive_sync_stats_t dstats;
+    memset(&dstats, 0, sizeof(dstats));
+    char derr[64] = {0};
+    esp_err_t d_err = gdrive_sync_run(NULL, NULL, NULL, &dstats, derr, sizeof(derr));
+    res->drive_ok = (d_err == ESP_OK);
+
+    char tlist[64] = {0}, caln[64] = {0};
+    get_task_list_name(tlist, sizeof(tlist));
+    get_cal_name(caln, sizeof(caln));
+
+    today_sync_summary_t tsum;
+    memset(&tsum, 0, sizeof(tsum));
+    res->today_ok = today_sync_run(tlist, caln, NULL, NULL, &tsum);
+
+    google_http_close_client();
+    wifi_manager_deinit();
+
+    if (res->drive_ok || res->today_ok) {
+        time_t now_t = time(NULL);
+        if (now_t >= 1700000000) {
+            nvs_handle_t h;
+            if (nvs_open(NVS_STATE_NS, NVS_READWRITE, &h) == ESP_OK) {
+                nvs_set_i64(h, NVS_KEY_LAST_SYNC, (int64_t)now_t);
+                nvs_commit(h);
+                nvs_close(h);
+            }
+        }
+    }
+    sd_storage_auto_purge_trash_if_needed(NULL);
+    ESP_LOGI(TAG, "03:00 AM auto-sync complete: drive=%s today=%s (tasks=%d events=%d)",
+             res->drive_ok ? "OK" : "FAIL",
+             res->today_ok ? "OK" : "FAIL",
+             tsum.task_count, tsum.event_count);
+}
+
+static void run_scheduled_3am_sleep_sync(void)
+{
+    ESP_LOGI(TAG, "=== Scheduled 03:00 AM Wakeup: Running Full Sync ===");
+
+    pmic_init_only(s_i2c_bus, s_i2c_mutex);
+    sd_storage_init();
+
+    deck_session_state_t saved_sess;
+    bool has_saved_sess = load_session_state(&saved_sess);
+    bool is_today_shown = (has_saved_sess &&
+                           saved_sess.view == APP_VIEW_READER &&
+                           (strcmp(saved_sess.full_path, TODAY_DOC_PATH) == 0 ||
+                            strcmp(saved_sess.filename, TODAY_DOC_NAME) == 0));
+
+    scheduled_3am_sync_result_t res = {0};
+    if (sd_storage_is_mounted() && has_google_token_json()) {
+        google_auth_init();
+        wifi_manager_load_credentials_from_nvs();
+        run_on_net_worker(scheduled_3am_sync_worker_fn, &res);
+    } else {
+        ESP_LOGW(TAG, "03:00 AM auto-sync skipped (SD=%d OAuth=%d)",
+                 (int)sd_storage_is_mounted(), (int)has_google_token_json());
+    }
+
+    /* Re-render EPD ONLY when TODAY.md was displayed before sleeping */
+    if (is_today_shown && res.today_ok) {
+        ESP_LOGI(TAG, "TODAY.md is displayed during sleep -> refreshing EPD...");
+        if (epd_3in97_init() == ESP_OK) {
+            epd_jp_font_init();
+            uint8_t *fb = alloc_psram_fb();
+            if (fb) {
+                if (saved_sess.rotation <= EPD_ROT_PORTRAIT_180) {
+                    epd_gfx_set_rotation((epd_rotation_t)saved_sess.rotation);
+                } else {
+                    epd_gfx_set_rotation(EPD_ROT_LANDSCAPE_90);
+                }
+
+                int font_idx = 1;
+                bool raw_mode = false;
+                reader_bookmark_t bm;
+                if (bookmarks_load(TODAY_DOC_NAME, &bm)) {
+                    font_idx = bm.font_size_idx;
+                    raw_mode = bm.raw_text;
+                }
+
+                size_t md_len = 0;
+                char *md = today_load_markdown_or_placeholder(TODAY_DOC_PATH, &md_len);
+                if (md) {
+                    reader_doc_t rd;
+                    reader_doc_init(&rd);
+                    reader_doc_layout(&rd, md, md_len, !raw_mode, font_idx);
+                    reader_doc_render_page(&rd, 0, fb, TODAY_DOC_NAME, "[SLEEP]",
+                                           pmic_get_battery_percentage(), pmic_is_charging());
+                    epd_3in97_display_frame(fb, false);
+                    vTaskDelay(pdMS_TO_TICKS(300));
+                    reader_doc_free(&rd);
+                    free(md);
+                }
+                free(fb);
+            }
+            epd_3in97_power_down();
+        }
+    }
+
+    board_audio_pa_force_off(true);
+    sd_storage_deinit();
+    pmic_prepare_deep_sleep();
+    configure_deep_sleep_wakeup_and_start();
+}
+
 static void enter_deep_sleep(void)
 {
     ESP_LOGI(TAG, "Entering Deep Sleep (view=%d)...", (int)s_view);
@@ -1951,18 +2251,7 @@ static void enter_deep_sleep(void)
     sd_storage_deinit();
     pmic_prepare_deep_sleep();
 
-    rtc_gpio_isolate(GPIO_ROTARY_UP);
-    rtc_gpio_isolate(GPIO_ROTARY_PUSH);
-    rtc_gpio_isolate(GPIO_ROTARY_DOWN);
-
-    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-    rtc_gpio_init(GPIO_BOOT_BUTTON);
-    rtc_gpio_set_direction(GPIO_BOOT_BUTTON, RTC_GPIO_MODE_INPUT_ONLY);
-    rtc_gpio_pullup_en(GPIO_BOOT_BUTTON);
-    rtc_gpio_pulldown_dis(GPIO_BOOT_BUTTON);
-    esp_sleep_enable_ext0_wakeup(GPIO_BOOT_BUTTON, 0);
-
-    esp_deep_sleep_start();
+    configure_deep_sleep_wakeup_and_start();
 }
 
 /* ---------- File Manager Actions (Rename, Folder Create/Move/Delete, Trash) ---------- */
@@ -2417,6 +2706,44 @@ static void open_search_hit(const sd_search_hit_t *hit, bool force_reader)
     }
 }
 
+/* ---------- Manual BLE Keyboard Disconnect ---------- */
+
+static bool disconnect_ble_keyboard(void)
+{
+    bool left_editor = false;
+    clear_kanji_rollback();
+    if (s_view == APP_VIEW_EDITOR) {
+        char tail[32];
+        size_t tn = jp_input_flush(&s_editor.jp, false, tail, sizeof(tail));
+        if (tn > 0) doc_buf_insert(&s_editor.doc, tail, tn);
+        if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
+        if (s_editor.filename[0] != '\0') {
+            size_t dlen = doc_buf_length(&s_editor.doc);
+            size_t cur = doc_buf_cursor(&s_editor.doc);
+            int pm = (dlen > 0) ? (int)((cur * 1000ULL) / dlen) : 0;
+            if (pm > 1000) pm = 1000;
+            reader_bookmark_t bm;
+            if (bookmarks_load(s_editor.filename, &bm)) {
+                s_reader_font_idx = bm.font_size_idx;
+                s_reader_raw_mode = bm.raw_text;
+            } else {
+                s_reader_raw_mode = false;
+            }
+            relayout_reader(pm);
+            s_view = APP_VIEW_READER;
+        } else {
+            return_to_file_list(NULL);
+        }
+        left_editor = true;
+    }
+    ble_hid_kbd_disconnect();
+    clamp_file_cursor();
+    show_banner("BLE キーボード",
+                left_editor ? "保存してリーダーへ切替・BLE切断しました" : "BLE キーボードを切断しました",
+                2500000LL);
+    return left_editor;
+}
+
 /* ---------- Context Submenu (Opened via BOOT Short Press) ---------- */
 
 static void open_submenu(void)
@@ -2451,8 +2778,17 @@ static void open_submenu(void)
                 }
             }
         }
-    } else if (s_view == APP_VIEW_READER) {
+    } else if (s_view == APP_VIEW_READER || s_view == APP_VIEW_EDITOR) {
         ctx.is_today_doc = s_is_today_doc;
+        if (ctx.sd_mounted && !s_in_trash_view && !s_is_today_doc) {
+            size_t dlen = 0;
+            char *all = doc_buf_extract_all(&s_editor.doc, &dlen);
+            if (all) {
+                ctx.has_todo_items =
+                    (today_extract_todos_from_markdown(all, dlen, time(NULL), NULL, 0) > 0);
+                free(all);
+            }
+        }
     }
 
     s_submenu_count = submenu_build(&ctx, s_submenu_items, SUBMENU_MAX_ITEMS);
@@ -2576,6 +2912,13 @@ static void execute_submenu_action(void)
                 return;
             }
             break;
+        case SUB_ACT_PUSH_TODOS:
+            if (!s_in_trash_view && !s_is_today_doc &&
+                (s_view == APP_VIEW_EDITOR || s_view == APP_VIEW_READER)) {
+                run_push_todos();
+                return;
+            }
+            break;
         case SUB_ACT_READER_TOGGLE_MD:
             if (s_view == APP_VIEW_READER) {
                 int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
@@ -2621,6 +2964,11 @@ static void execute_submenu_action(void)
                 editor_set_toast(&s_editor, "BLEキーボードをスキャン中...", esp_timer_get_time(), 3000000LL);
             } else {
                 show_banner("BLE キーボード", "キーボードをスキャン中 (20秒)...", 3000000LL);
+            }
+            break;
+        case SUB_ACT_BLE_DISCONNECT:
+            if (disconnect_ble_keyboard()) {
+                force_full = true;
             }
             break;
         case SUB_ACT_WIFI_PORTAL:
@@ -3491,7 +3839,12 @@ static void handle_button_event(const input_event_t *evt)
                 break;
             }
             if (s_view == APP_VIEW_FILE_LIST) {
-                ble_hid_kbd_start_scan(20);
+                if (has_kbd()) {
+                    disconnect_ble_keyboard();
+                } else {
+                    ble_hid_kbd_start_scan(20);
+                    show_banner("BLE キーボード", "キーボードをスキャン中 (20秒)...", 3000000LL);
+                }
                 render_ui(false);
             } else if (s_view == APP_VIEW_READER) {
                 int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
@@ -3568,6 +3921,12 @@ void app_main(void)
     ESP_ERROR_CHECK(init_i2c_bus());
     rtc_pcf85063_init(s_i2c_bus, s_i2c_mutex);
     rtc_sync_system_time();
+
+    /* Daily 03:00 AM scheduled wakeup from Deep Sleep: run headless full sync,
+     * refresh EPD ONLY if TODAY.md was displayed, then return directly to Deep Sleep. */
+    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_TIMER) {
+        run_scheduled_3am_sleep_sync();
+    }
 
     s_input_queue = xQueueCreate(16, sizeof(input_event_t));
     s_kbd_queue = xQueueCreate(64, sizeof(kbd_event_t));
@@ -3685,6 +4044,21 @@ void app_main(void)
 
     s_last_activity_us = esp_timer_get_time();
 
+    /* Track daily 03:00 AM awake full sync (do not fire spuriously if booted at/after 03:00) */
+    int last_auto_sync_yyyymmdd = 0;
+    int64_t last_3am_check_us = s_last_activity_us;
+    {
+        time_t boot_now = time(NULL);
+        if (boot_now >= 1700000000) {
+            struct tm btm = {0};
+            localtime_r(&boot_now, &btm);
+            if (btm.tm_hour >= 3) {
+                last_auto_sync_yyyymmdd = (btm.tm_year + 1900) * 10000 +
+                                          (btm.tm_mon + 1) * 100 + btm.tm_mday;
+            }
+        }
+    }
+
     for (;;) {
         bool drained_any = false;
         bool kbd_need_render = false;
@@ -3717,6 +4091,23 @@ void app_main(void)
             (now - s_last_edit_us) >= AUTO_SAVE_DELAY_US) {
             if (save_current_document(false)) {
                 render_ui(false);
+            }
+        }
+
+        /* Awake at 03:00 AM -> run full sync only (stay awake on current view) */
+        if (s_overlay == OVERLAY_NONE && (now - last_3am_check_us) >= 1000000LL) {
+            last_3am_check_us = now;
+            time_t now_t = time(NULL);
+            if (now_t >= 1700000000) {
+                struct tm ltm = {0};
+                localtime_r(&now_t, &ltm);
+                int cur_ymd = (ltm.tm_year + 1900) * 10000 +
+                              (ltm.tm_mon + 1) * 100 + ltm.tm_mday;
+                if (ltm.tm_hour == 3 && cur_ymd != last_auto_sync_yyyymmdd) {
+                    last_auto_sync_yyyymmdd = cur_ymd;
+                    ESP_LOGI(TAG, "03:00 AM reached while awake -> running daily full sync...");
+                    run_all_sync();
+                }
             }
         }
 

@@ -42,9 +42,11 @@ typedef enum {
     SUB_ACT_CYCLE_FONT,
     SUB_ACT_DRIVE_SYNC,
     SUB_ACT_TODAY_SYNC,
+    SUB_ACT_PUSH_TODOS,
     SUB_ACT_TOGGLE_ROTATION,
     SUB_ACT_FULL_REFRESH,
     SUB_ACT_BLE_SCAN,
+    SUB_ACT_BLE_DISCONNECT,
     SUB_ACT_WIFI_PORTAL,
     SUB_ACT_SLEEP,
 } submenu_action_t;
@@ -65,6 +67,7 @@ typedef struct {
     bool sel_is_dir;
     bool sel_dir_is_empty;
     bool is_today_doc;       /* true when TODAY.md is selected (file list) or open (reader) */
+    bool has_todo_items;     /* true when active normal doc has >=1 #TODO list item */
 } submenu_ctx_t;
 
 /**

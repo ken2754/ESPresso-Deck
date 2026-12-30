@@ -9,6 +9,15 @@ static void push_item(submenu_item_t *out, size_t max_items, size_t *io_cnt,
     (*io_cnt)++;
 }
 
+static void push_ble_item(submenu_item_t *out, size_t max_items, size_t *io_cnt, bool ble_connected)
+{
+    if (ble_connected) {
+        push_item(out, max_items, io_cnt, SUB_ACT_BLE_DISCONNECT, "BLE キーボード切断");
+    } else {
+        push_item(out, max_items, io_cnt, SUB_ACT_BLE_SCAN, "BLE キーボード再スキャン");
+    }
+}
+
 size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t max_items)
 {
     if (!ctx || !out_items || max_items == 0) return 0;
@@ -26,7 +35,7 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
             push_item(out_items, max_items, &n, SUB_ACT_CLOSE_TRASH, "ゴミ箱を閉じる");
             push_item(out_items, max_items, &n, SUB_ACT_TOGGLE_ROTATION, "画面回転 (横 ↔ 縦)");
             push_item(out_items, max_items, &n, SUB_ACT_FULL_REFRESH, "画面フルリフレッシュ");
-            push_item(out_items, max_items, &n, SUB_ACT_BLE_SCAN, "BLE キーボード再スキャン");
+            push_ble_item(out_items, max_items, &n, ctx->ble_connected);
             push_item(out_items, max_items, &n, SUB_ACT_SLEEP, "スリープ");
             return n;
         }
@@ -76,7 +85,7 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
         }
         push_item(out_items, max_items, &n, SUB_ACT_TOGGLE_ROTATION, "画面回転 (横 ↔ 縦)");
         push_item(out_items, max_items, &n, SUB_ACT_FULL_REFRESH, "画面フルリフレッシュ");
-        push_item(out_items, max_items, &n, SUB_ACT_BLE_SCAN, "BLE キーボード再スキャン");
+        push_ble_item(out_items, max_items, &n, ctx->ble_connected);
         push_item(out_items, max_items, &n, SUB_ACT_WIFI_PORTAL, "設定ポータル (Wi-Fi/Drive)");
         push_item(out_items, max_items, &n, SUB_ACT_SLEEP, "スリープ");
         return n;
@@ -90,6 +99,9 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
         }
         if (ctx->ble_connected) {
             push_item(out_items, max_items, &n, SUB_ACT_SEARCH_DOC, "ドキュメント内検索");
+        }
+        if (ctx->sd_mounted && !ctx->in_trash && !ctx->is_today_doc && ctx->has_todo_items) {
+            push_item(out_items, max_items, &n, SUB_ACT_PUSH_TODOS, "TODO を GoogleTasks に送信");
         }
         if (!ctx->in_trash && !ctx->is_today_doc) {
             push_item(out_items, max_items, &n, SUB_ACT_GEMINI_ALL, "Gemini 漢字変換 (全文)");
@@ -105,7 +117,7 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
         }
         push_item(out_items, max_items, &n, SUB_ACT_TOGGLE_ROTATION, "画面回転 (横 ↔ 縦)");
         push_item(out_items, max_items, &n, SUB_ACT_FULL_REFRESH, "画面フルリフレッシュ");
-        push_item(out_items, max_items, &n, SUB_ACT_BLE_SCAN, "BLE キーボード再スキャン");
+        push_ble_item(out_items, max_items, &n, ctx->ble_connected);
         push_item(out_items, max_items, &n, SUB_ACT_WIFI_PORTAL, "設定ポータル (Wi-Fi/Drive)");
         push_item(out_items, max_items, &n, SUB_ACT_SLEEP, "スリープ");
         return n;
@@ -115,6 +127,9 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
     if (ctx->ble_connected) {
         push_item(out_items, max_items, &n, SUB_ACT_EDITOR_SAVE, "保存する");
         push_item(out_items, max_items, &n, SUB_ACT_SEARCH_DOC, "ドキュメント内検索");
+        if (ctx->sd_mounted && ctx->has_todo_items) {
+            push_item(out_items, max_items, &n, SUB_ACT_PUSH_TODOS, "TODO を GoogleTasks に送信");
+        }
         push_item(out_items, max_items, &n, SUB_ACT_GOTO_READER, "リーダー表示へ切替");
         push_item(out_items, max_items, &n, SUB_ACT_GOTO_FILE_LIST, "ノート一覧へ");
         push_item(out_items, max_items, &n, SUB_ACT_GEMINI_PARA, "Gemini 漢字変換 (段落)");
@@ -132,7 +147,7 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
     }
     push_item(out_items, max_items, &n, SUB_ACT_TOGGLE_ROTATION, "画面回転 (横 ↔ 縦)");
     push_item(out_items, max_items, &n, SUB_ACT_FULL_REFRESH, "画面フルリフレッシュ");
-    push_item(out_items, max_items, &n, SUB_ACT_BLE_SCAN, "BLE キーボード再スキャン");
+    push_ble_item(out_items, max_items, &n, ctx->ble_connected);
     push_item(out_items, max_items, &n, SUB_ACT_WIFI_PORTAL, "設定ポータル (Wi-Fi/Drive)");
     push_item(out_items, max_items, &n, SUB_ACT_SLEEP, "スリープ");
     return n;

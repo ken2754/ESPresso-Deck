@@ -182,11 +182,13 @@ static void test_markdown_reader_toggle_and_persistence(void)
     char *md = today_build_markdown(&st, &md_len);
     assert(md != NULL && md_len > 200);
     assert(strstr(md, "# TODAY  2026-12-30 (水)") != NULL);
-    assert(strstr(md, "## カレンダー") != NULL);
+    const char *p_tasks = strstr(md, "## タスク");
+    const char *p_hr    = strstr(md, "\n---\n");
+    const char *p_cal   = strstr(md, "## カレンダー");
+    assert(p_tasks != NULL && p_hr != NULL && p_cal != NULL);
+    assert(p_tasks < p_hr && p_hr < p_cal); /* Tasks FIRST, then ---, then Calendar */
     assert(strstr(md, "- [09:00] 朝会") != NULL);
     assert(strstr(md, "- [終日] 年末休み") != NULL);
-    assert(strstr(md, "---") != NULL);
-    assert(strstr(md, "## タスク") != NULL);
 
     /* Lay out in Reader and verify global task index mapping across pages */
     epd_gfx_set_rotation(EPD_ROT_LANDSCAPE_90);
@@ -254,7 +256,138 @@ static void test_markdown_reader_toggle_and_persistence(void)
     today_state_free(&reloaded);
     today_state_free(&st);
     free(md);
-    printf("[PASS] TODAY.md Markdown layout, multi-page global task mapping & JSON round-trip\n");
+    printf("[PASS] TODAY.md Markdown layout (Tasks-first), multi-page global task mapping & JSON round-trip\n");
+}
+
+static void test_todo_extraction_and_removal(void)
+{
+    setenv("TZ", "JST-9", 1);
+    tzset();
+    /* Fixed reference date: 2026-12-30 10:00:00 JST */
+    struct tm ref_tm = {0};
+    ref_tm.tm_year = 2026 - 1900;
+    ref_tm.tm_mon = 12 - 1;
+    ref_tm.tm_mday = 30;
+    ref_tm.tm_hour = 10;
+    ref_tm.tm_min = 0;
+    ref_tm.tm_sec = 0;
+    ref_tm.tm_isdst = -1;
+    time_t ref_now = mktime(&ref_tm);
+
+    const char *sample =
+        "# 通常のメモ\n"
+        "- これはTODOではない\n"
+        "\n"
+        "```markdown\n"
+        "#TODO\n"
+        "- コードブロック内は無視\n"
+        "```\n"
+        "\n"
+        "#TODO\n"
+        "- 牛乳を買う @20261231_1430\n"
+        "- [ ] 歯医者予約 @2026-12-31_9:05\n"
+        "- [x] 領収書提出 @20261231\n"
+        "- 年始挨拶 @0105\n"
+        "- 夕方コール @17:45\n"
+        "- メール送信 contact@example.com @1530\n"
+        "- [X] [08:00] 朝の体操 @20261231_0800\n"
+        "\n"
+        "## メモ\n"
+        "- セクション外は対象外\n"
+        "\n"
+        "## TODO\n"
+        "- 期限なしタスク\n"
+        "---\n"
+        "- 区切り線以降も対象外\n";
+
+    today_todo_entry_t items[16];
+    size_t count = today_extract_todos_from_markdown(sample, strlen(sample), ref_now, items, 16);
+    assert(count == 8);
+
+    /* 0: @20261231_1430 */
+    assert(strcmp(items[0].title, "[14:30] 牛乳を買う") == 0);
+    assert(strcmp(items[0].due_rfc3339, "2026-12-31T00:00:00.000Z") == 0);
+    assert(!items[0].is_completed);
+
+    /* 1: @2026-12-31_9:05 */
+    assert(strcmp(items[1].title, "[09:05] 歯医者予約") == 0);
+    assert(strcmp(items[1].due_rfc3339, "2026-12-31T00:00:00.000Z") == 0);
+    assert(!items[1].is_completed);
+
+    /* 2: - [x] @20261231 (date-only, completed) */
+    assert(strcmp(items[2].title, "領収書提出") == 0);
+    assert(strcmp(items[2].due_rfc3339, "2026-12-31T00:00:00.000Z") == 0);
+    assert(items[2].is_completed);
+
+    /* 3: @0105 rolls over from Dec 2026 to Jan 2027 */
+    assert(strcmp(items[3].title, "年始挨拶") == 0);
+    assert(strcmp(items[3].due_rfc3339, "2027-01-05T00:00:00.000Z") == 0);
+
+    /* 4: @17:45 time-only -> today + [17:45] */
+    assert(strcmp(items[4].title, "[17:45] 夕方コール") == 0);
+    assert(strcmp(items[4].due_rfc3339, "2026-12-30T00:00:00.000Z") == 0);
+
+    /* 5: email preserved, @1530 parsed as today 15:30 */
+    assert(strcmp(items[5].title, "[15:30] メール送信 contact@example.com") == 0);
+    assert(strcmp(items[5].due_rfc3339, "2026-12-30T00:00:00.000Z") == 0);
+
+    /* 6: existing [08:00] prefix not duplicated */
+    assert(strcmp(items[6].title, "[08:00] 朝の体操") == 0);
+    assert(strcmp(items[6].due_rfc3339, "2026-12-31T00:00:00.000Z") == 0);
+    assert(items[6].is_completed);
+
+    /* 7: second ## TODO heading, no due */
+    assert(strcmp(items[7].title, "期限なしタスク") == 0);
+    assert(items[7].due_rfc3339[0] == '\0');
+    assert(!items[7].is_completed);
+
+    /* Count-only mode (out_items == NULL) returns same count */
+    assert(today_extract_todos_from_markdown(sample, strlen(sample), ref_now, NULL, 0) == 8);
+
+    /* Mark all except item[1] as pushed and verify partial line removal */
+    for (size_t i = 0; i < count; i++) items[i].pushed = (i != 1);
+    size_t out_len = 0;
+    char *updated = today_remove_pushed_todo_lines(sample, strlen(sample), items, count, &out_len);
+    assert(updated != NULL);
+    assert(strstr(updated, "#TODO\n") != NULL);                 /* Heading kept */
+    assert(strstr(updated, "歯医者予約") != NULL);               /* Failed item kept */
+    assert(strstr(updated, "牛乳を買う") == NULL);               /* Pushed item removed */
+    assert(strstr(updated, "期限なしタスク") == NULL);            /* Second section pushed item removed */
+    assert(strstr(updated, "これはTODOではない") != NULL);       /* Prose kept */
+    assert(strstr(updated, "コードブロック内は無視") != NULL);   /* Fence kept */
+    assert(strstr(updated, "セクション外は対象外") != NULL);     /* Other heading kept */
+    assert(strstr(updated, "区切り線以降も対象外") != NULL);     /* After HR kept */
+    free(updated);
+
+    printf("[PASS] #TODO extraction, @due variants, fence/section guards & partial line removal\n");
+}
+
+static void test_next_3am_timer(void)
+{
+    setenv("TZ", "JST-9", 1);
+    tzset();
+
+    assert(today_seconds_until_next_3am(0) == 0);
+    assert(today_seconds_until_next_3am(1000) == 0);
+
+    struct tm t = {0};
+    t.tm_year = 2026 - 1900; t.tm_mon = 12 - 1; t.tm_mday = 30;
+    t.tm_hour = 2; t.tm_min = 58; t.tm_sec = 0; t.tm_isdst = -1;
+    assert(today_seconds_until_next_3am(mktime(&t)) == 120ULL);
+
+    /* Within 60s of 03:00 -> rolls to next day to avoid wakeup loops */
+    t.tm_hour = 2; t.tm_min = 59; t.tm_sec = 30; t.tm_isdst = -1;
+    assert(today_seconds_until_next_3am(mktime(&t)) == 86430ULL);
+
+    /* Exactly 03:00:00 -> next day 03:00:00 (86400s) */
+    t.tm_hour = 3; t.tm_min = 0; t.tm_sec = 0; t.tm_isdst = -1;
+    assert(today_seconds_until_next_3am(mktime(&t)) == 86400ULL);
+
+    /* 23:30:00 -> 3.5 hours = 12600s */
+    t.tm_hour = 23; t.tm_min = 30; t.tm_sec = 0; t.tm_isdst = -1;
+    assert(today_seconds_until_next_3am(mktime(&t)) == 12600ULL);
+
+    printf("[PASS] Daily 03:00 AM timer calculation & wakeup-loop guard\n");
 }
 
 static bool submenu_has(const submenu_item_t *items, size_t cnt, submenu_action_t act)
@@ -269,7 +402,7 @@ static void test_today_submenu_rules(void)
 {
     submenu_item_t items[SUBMENU_MAX_ITEMS];
 
-    /* 1. File list with TODAY.md selected (even with BLE connected): read-only + Today sync + All sync */
+    /* 1. File list with TODAY.md selected + BLE connected: read-only, Today/All sync, BLE disconnect */
     submenu_ctx_t ctx = {
         .view = SUBMENU_VIEW_FILE_LIST,
         .ble_connected = true,
@@ -281,25 +414,67 @@ static void test_today_submenu_rules(void)
     assert(submenu_has(items, n, SUB_ACT_OPEN_READER));
     assert(submenu_has(items, n, SUB_ACT_TODAY_SYNC));
     assert(submenu_has(items, n, SUB_ACT_DRIVE_SYNC));
+    assert(submenu_has(items, n, SUB_ACT_BLE_DISCONNECT));
+    assert(!submenu_has(items, n, SUB_ACT_BLE_SCAN));
     assert(!submenu_has(items, n, SUB_ACT_OPEN_EDITOR));
     assert(!submenu_has(items, n, SUB_ACT_RENAME_ENTRY));
     assert(!submenu_has(items, n, SUB_ACT_MOVE_FILE));
     assert(!submenu_has(items, n, SUB_ACT_DELETE_FILE));
 
-    /* 2. Reader viewing TODAY.md (even with BLE connected): no Editor, no Gemini, Today-only sync */
+    /* 1b. File list with BLE disconnected -> BLE scan, NO BLE disconnect */
+    ctx.ble_connected = false;
+    n = submenu_build(&ctx, items, SUBMENU_MAX_ITEMS);
+    assert(submenu_has(items, n, SUB_ACT_BLE_SCAN));
+    assert(!submenu_has(items, n, SUB_ACT_BLE_DISCONNECT));
+
+    /* 2. Reader viewing TODAY.md (even with BLE connected): no Editor, no Gemini, no Push TODO, Today-only sync */
     submenu_ctx_t rctx = {
         .view = SUBMENU_VIEW_READER,
         .ble_connected = true,
         .sd_mounted = true,
         .is_today_doc = true,
+        .has_todo_items = true, /* Must still be suppressed on TODAY.md */
     };
     n = submenu_build(&rctx, items, SUBMENU_MAX_ITEMS);
     assert(submenu_has(items, n, SUB_ACT_TODAY_SYNC));
+    assert(submenu_has(items, n, SUB_ACT_BLE_DISCONNECT));
+    assert(!submenu_has(items, n, SUB_ACT_BLE_SCAN));
     assert(!submenu_has(items, n, SUB_ACT_DRIVE_SYNC));
     assert(!submenu_has(items, n, SUB_ACT_GOTO_EDITOR));
     assert(!submenu_has(items, n, SUB_ACT_GEMINI_ALL));
+    assert(!submenu_has(items, n, SUB_ACT_PUSH_TODOS));
 
-    printf("[PASS] TODAY.md submenu rules (read-only + Calendar/Tasks sync vs All sync)\n");
+    /* 3. Reader viewing normal doc: SUB_ACT_PUSH_TODOS shown ONLY when has_todo_items == true */
+    rctx.is_today_doc = false;
+    rctx.has_todo_items = false;
+    n = submenu_build(&rctx, items, SUBMENU_MAX_ITEMS);
+    assert(!submenu_has(items, n, SUB_ACT_PUSH_TODOS));
+
+    rctx.has_todo_items = true;
+    n = submenu_build(&rctx, items, SUBMENU_MAX_ITEMS);
+    assert(submenu_has(items, n, SUB_ACT_PUSH_TODOS));
+
+    rctx.in_trash = true;
+    n = submenu_build(&rctx, items, SUBMENU_MAX_ITEMS);
+    assert(!submenu_has(items, n, SUB_ACT_PUSH_TODOS));
+
+    /* 4. Editor view: SUB_ACT_PUSH_TODOS conditional + SUB_ACT_BLE_DISCONNECT when BLE connected */
+    submenu_ctx_t ectx = {
+        .view = SUBMENU_VIEW_EDITOR,
+        .ble_connected = true,
+        .sd_mounted = true,
+        .has_todo_items = false,
+    };
+    n = submenu_build(&ectx, items, SUBMENU_MAX_ITEMS);
+    assert(!submenu_has(items, n, SUB_ACT_PUSH_TODOS));
+    assert(submenu_has(items, n, SUB_ACT_BLE_DISCONNECT));
+    assert(!submenu_has(items, n, SUB_ACT_BLE_SCAN));
+
+    ectx.has_todo_items = true;
+    n = submenu_build(&ectx, items, SUBMENU_MAX_ITEMS);
+    assert(submenu_has(items, n, SUB_ACT_PUSH_TODOS));
+
+    printf("[PASS] TODAY.md, #TODO push & BLE disconnect submenu rules\n");
 }
 
 int main(int argc, char **argv)
@@ -313,6 +488,8 @@ int main(int argc, char **argv)
     test_title_parsing();
     test_gtd_sequential_filter_sort_and_capacity();
     test_markdown_reader_toggle_and_persistence();
+    test_todo_extraction_and_removal();
+    test_next_3am_timer();
     test_today_submenu_rules();
 
     epd_jp_font_deinit();

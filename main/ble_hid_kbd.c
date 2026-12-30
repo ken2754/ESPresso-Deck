@@ -346,6 +346,7 @@ static bool s_scanning = false;
 static bool s_connecting = false;
 static bool s_connected = false;
 static bool s_shutting_down = false;
+static bool s_manual_disconnect = false;
 
 static uint16_t s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static int s_battery_pct = -1;
@@ -946,7 +947,7 @@ static int nimble_gap_event_cb(struct ble_gap_event *event, void *arg)
             s_connecting = false;
             s_battery_pct = -1;
             emit_status_event(KBD_EVT_DISCONNECTED);
-            if (!s_shutting_down && s_synced) {
+            if (!s_shutting_down && !s_manual_disconnect && s_synced) {
                 ble_hid_kbd_start_scan(20);
             }
             return 0;
@@ -993,6 +994,7 @@ esp_err_t ble_hid_kbd_init(QueueHandle_t key_event_queue)
 
     s_key_queue = key_event_queue;
     s_shutting_down = false;
+    s_manual_disconnect = false;
     s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
     memset(&s_hogp, 0, sizeof(s_hogp));
     ble_hid_kbd_parser_reset(&s_parser);
@@ -1039,6 +1041,7 @@ esp_err_t ble_hid_kbd_start_scan(uint32_t duration_sec)
 {
     if (!s_initialized || !s_synced || s_shutting_down) return ESP_ERR_INVALID_STATE;
     if (s_connected || s_connecting) return ESP_OK;
+    s_manual_disconnect = false;
     if (s_scanning) ble_gap_disc_cancel();
 
     struct ble_gap_disc_params params;
@@ -1061,6 +1064,7 @@ esp_err_t ble_hid_kbd_start_scan(uint32_t duration_sec)
 
 esp_err_t ble_hid_kbd_disconnect(void)
 {
+    s_manual_disconnect = true;
     if (s_scanning) {
         ble_gap_disc_cancel();
         s_scanning = false;
@@ -1071,6 +1075,7 @@ esp_err_t ble_hid_kbd_disconnect(void)
     }
     s_connected = false;
     s_connecting = false;
+    s_battery_pct = -1;
     return ESP_OK;
 }
 

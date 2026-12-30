@@ -79,6 +79,24 @@ typedef struct {
     char error_msg[96];
 } today_sync_summary_t;
 
+#define TODAY_MAX_PUSH_TODOS    64
+
+typedef struct {
+    size_t line_start;                /* Byte offset of line start in source Markdown */
+    size_t line_end;                  /* Byte offset right after line's trailing '\n' (or EOF) */
+    char title[TODAY_TITLE_MAX];      /* Clean task title (with [HH:MM] prefix if time specified) */
+    char due_rfc3339[32];             /* "YYYY-MM-DDT00:00:00.000Z" or empty */
+    bool is_completed;                /* true when written as "- [x]" or "- [X]" */
+    bool pushed;                      /* Set true once Google Tasks API returns 200 OK */
+} today_todo_entry_t;
+
+typedef struct {
+    int found_count;
+    int pushed_count;
+    int error_count;
+    char error_msg[96];
+} today_todo_push_summary_t;
+
 typedef void (*today_sync_progress_cb_t)(const char *status_line, void *user_ctx);
 
 /* State lifecycle */
@@ -99,9 +117,24 @@ void today_sort_calendar_events(today_cal_event_t *events, size_t count);
 void today_merge_pending_toggles(today_state_t *fresh_state,
                                  const today_state_t *prev_state);
 
-/* Markdown rendering & fallback placeholder */
+/* Markdown rendering & fallback placeholder (Tasks first, then Calendar) */
 char *today_build_markdown(const today_state_t *st, size_t *out_len);
 char *today_build_placeholder_markdown(size_t *out_len);
+
+/* Extract '- ', '- [ ] ', '- [x] ' items under #TODO headings & remove pushed lines */
+size_t today_extract_todos_from_markdown(const char *utf8_src,
+                                         size_t src_len,
+                                         time_t now,
+                                         today_todo_entry_t *out_items,
+                                         size_t max_items);
+char *today_remove_pushed_todo_lines(const char *utf8_src,
+                                     size_t src_len,
+                                     const today_todo_entry_t *items,
+                                     size_t count,
+                                     size_t *out_len);
+
+/* Compute seconds until next local 03:00:00 (at least 60s in the future) */
+uint64_t today_seconds_until_next_3am(time_t now);
 
 /* JSON state serialization (for /sdcard/.meta/today_state.json) */
 char *today_state_to_json(const today_state_t *st);
@@ -133,6 +166,20 @@ bool today_sync_run(const char *target_task_list,
                     today_sync_progress_cb_t progress_cb,
                     void *progress_ctx,
                     today_sync_summary_t *out_summary);
+
+/**
+ * @brief Push #TODO items from a normal document to Google Tasks API (assumes Wi-Fi connected).
+ *        On success for one or more items, allocates updated Markdown (with only pushed lines removed)
+ *        into *out_updated_md (caller frees).
+ */
+bool today_push_todos_from_markdown(const char *utf8_src,
+                                    size_t src_len,
+                                    const char *target_task_list,
+                                    today_sync_progress_cb_t progress_cb,
+                                    void *progress_ctx,
+                                    char **out_updated_md,
+                                    size_t *out_updated_len,
+                                    today_todo_push_summary_t *out_summary);
 #endif
 
 #ifdef __cplusplus

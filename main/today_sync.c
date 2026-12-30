@@ -576,27 +576,8 @@ char *today_build_markdown(const today_state_t *st, size_t *out_len)
     }
     if (!md_sb_append(&sb, line)) { free(sb.buf); return NULL; }
 
-    /* Calendar section */
-    if (!md_sb_append(&sb, "## カレンダー\n\n")) { free(sb.buf); return NULL; }
-    if (!st || st->event_count == 0) {
-        if (!md_sb_append(&sb, "（本日の予定はありません）\n")) { free(sb.buf); return NULL; }
-    } else {
-        for (size_t i = 0; i < st->event_count; i++) {
-            const today_cal_event_t *ev = &st->events[i];
-            if (ev->is_all_day) {
-                snprintf(line, sizeof(line), "- [終日] %.190s\n", ev->title);
-            } else {
-                snprintf(line, sizeof(line), "- %.200s\n", ev->title);
-            }
-            if (!md_sb_append(&sb, line)) { free(sb.buf); return NULL; }
-        }
-        if (st->has_overflow_events) {
-            if (!md_sb_append(&sb, "- …（上限を超える予定を省略）\n")) { free(sb.buf); return NULL; }
-        }
-    }
-
-    if (!md_sb_append(&sb, "\n---\n\n## タスク\n\n")) { free(sb.buf); return NULL; }
-
+    /* Tasks section FIRST (top of document for instant check-off on wake) */
+    if (!md_sb_append(&sb, "## タスク\n\n")) { free(sb.buf); return NULL; }
     if (!st || st->task_count == 0) {
         if (!md_sb_append(&sb, "（本日のタスクはありません）\n")) { free(sb.buf); return NULL; }
     } else {
@@ -611,6 +592,26 @@ char *today_build_markdown(const today_state_t *st, size_t *out_len)
                 free(sb.buf);
                 return NULL;
             }
+        }
+    }
+
+    if (!md_sb_append(&sb, "\n---\n\n## カレンダー\n\n")) { free(sb.buf); return NULL; }
+
+    /* Calendar section BELOW Tasks */
+    if (!st || st->event_count == 0) {
+        if (!md_sb_append(&sb, "（本日の予定はありません）\n")) { free(sb.buf); return NULL; }
+    } else {
+        for (size_t i = 0; i < st->event_count; i++) {
+            const today_cal_event_t *ev = &st->events[i];
+            if (ev->is_all_day) {
+                snprintf(line, sizeof(line), "- [終日] %.190s\n", ev->title);
+            } else {
+                snprintf(line, sizeof(line), "- %.200s\n", ev->title);
+            }
+            if (!md_sb_append(&sb, line)) { free(sb.buf); return NULL; }
+        }
+        if (st->has_overflow_events) {
+            if (!md_sb_append(&sb, "- …（上限を超える予定を省略）\n")) { free(sb.buf); return NULL; }
         }
     }
 
@@ -634,6 +635,452 @@ char *today_build_placeholder_markdown(size_t *out_len)
     memcpy(out, msg, n + 1);
     if (out_len) *out_len = n;
     return out;
+}
+
+/* --- #TODO Section Extraction, @due Date/Time Parser & Next-3am Calculator --- */
+
+static int days_in_month(int y, int m)
+{
+    static const int k_dim[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (m < 1 || m > 12) return 0;
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) return 29;
+    return k_dim[m - 1];
+}
+
+static bool valid_ymd(int y, int m, int d)
+{
+    return (y >= 2000 && y <= 2099 && m >= 1 && m <= 12 && d >= 1 && d <= days_in_month(y, m));
+}
+
+static bool valid_hm(int h, int m)
+{
+    return (h >= 0 && h <= 23 && m >= 0 && m <= 59);
+}
+
+static bool parse_time_part(const char *s, size_t len, int *out_h, int *out_m)
+{
+    if (!s || len < 3 || len > 5) return false;
+    int h = 0, m = 0;
+    const char *colon = (const char *)memchr(s, ':', len);
+    if (colon) {
+        size_t hl = (size_t)(colon - s);
+        size_t ml = len - hl - 1;
+        if (hl < 1 || hl > 2 || ml != 2) return false;
+        for (size_t i = 0; i < hl; i++) if (!isdigit((unsigned char)s[i])) return false;
+        for (size_t i = 0; i < ml; i++) if (!isdigit((unsigned char)colon[1 + i])) return false;
+        h = (hl == 1) ? (s[0] - '0') : ((s[0] - '0') * 10 + (s[1] - '0'));
+        m = (colon[1] - '0') * 10 + (colon[2] - '0');
+        if (!valid_hm(h, m)) return false;
+        *out_h = h;
+        *out_m = m;
+        return true;
+    }
+    if (len == 4) {
+        for (size_t i = 0; i < 4; i++) if (!isdigit((unsigned char)s[i])) return false;
+        h = (s[0] - '0') * 10 + (s[1] - '0');
+        m = (s[2] - '0') * 10 + (s[3] - '0');
+        if (!valid_hm(h, m)) return false;
+        *out_h = h;
+        *out_m = m;
+        return true;
+    }
+    return false;
+}
+
+static bool parse_date_part(const char *s, size_t len, int cur_y, int cur_m, int cur_d,
+                            int *out_y, int *out_m, int *out_d)
+{
+    if (!s || len < 3 || len > 10) return false;
+
+    /* 1. Compact 8-digit YYYYMMDD */
+    if (len == 8) {
+        for (size_t i = 0; i < 8; i++) if (!isdigit((unsigned char)s[i])) return false;
+        int y = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+        int m = (s[4] - '0') * 10 + (s[5] - '0');
+        int d = (s[6] - '0') * 10 + (s[7] - '0');
+        if (!valid_ymd(y, m, d)) return false;
+        *out_y = y; *out_m = m; *out_d = d;
+        return true;
+    }
+
+    /* 2. Compact 4-digit MMDD (year omitted -> roll over to next year if already past) */
+    if (len == 4) {
+        for (size_t i = 0; i < 4; i++) if (!isdigit((unsigned char)s[i])) return false;
+        int m = (s[0] - '0') * 10 + (s[1] - '0');
+        int d = (s[2] - '0') * 10 + (s[3] - '0');
+        int y = cur_y;
+        if (!valid_ymd(y, m, d)) return false;
+        if (m < cur_m || (m == cur_m && d < cur_d)) {
+            y++;
+            if (!valid_ymd(y, m, d)) return false;
+        }
+        *out_y = y; *out_m = m; *out_d = d;
+        return true;
+    }
+
+    /* 3. Delimited YYYY-MM-DD / YYYY/MM/DD or MM-DD / MM/DD */
+    char tmp[16];
+    if (len >= sizeof(tmp)) return false;
+    memcpy(tmp, s, len);
+    tmp[len] = '\0';
+
+    int a = 0, b = 0, c = 0;
+    char sep1 = 0, sep2 = 0;
+    int pos = 0;
+    if (sscanf(tmp, "%d%c%d%c%d%n", &a, &sep1, &b, &sep2, &c, &pos) == 5 &&
+        (size_t)pos == len && (sep1 == '-' || sep1 == '/') && sep2 == sep1) {
+        if (!valid_ymd(a, b, c)) return false;
+        *out_y = a; *out_m = b; *out_d = c;
+        return true;
+    }
+    pos = 0;
+    if (sscanf(tmp, "%d%c%d%n", &a, &sep1, &b, &pos) == 3 &&
+        (size_t)pos == len && (sep1 == '-' || sep1 == '/')) {
+        int y = cur_y;
+        if (!valid_ymd(y, a, b)) return false;
+        if (a < cur_m || (a == cur_m && b < cur_d)) {
+            y++;
+            if (!valid_ymd(y, a, b)) return false;
+        }
+        *out_y = y; *out_m = a; *out_d = b;
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Parse a token starting right after '@' (length tok_len).
+ * Supported variants:
+ *   @yyyymmdd_hhmm, @yyyymmdd-hhmm, @yyyymmddThhmm, @yyyy-mm-dd_hh:mm, @yyyy/mm/dd_hh:mm
+ *   @yyyymmdd, @yyyy-mm-dd, @yyyy/mm/dd
+ *   @mmdd_hhmm, @mmdd-hhmm, @mm/dd_hh:mm, @mm-dd_hh:mm, @mmdd, @mm/dd, @mm-dd
+ *   @hh:mm, @hhmm (when 4-digit is not a valid MMDD, e.g. @1430 / @0900 / @0945)
+ */
+static bool parse_at_due_token(const char *tok, size_t tok_len,
+                               int cur_y, int cur_m, int cur_d,
+                               bool *out_has_date, int *out_y, int *out_m, int *out_d,
+                               bool *out_has_time, int *out_h, int *out_min)
+{
+    if (!tok || tok_len < 3 || tok_len > 20 || !isdigit((unsigned char)tok[0])) return false;
+
+    *out_has_date = false;
+    *out_has_time = false;
+
+    /* Check for date + separator ('_', 'T', 't', or '-' after 8-digit/4-digit compact date) + time */
+    const char *sep = NULL;
+    for (size_t i = 0; i < tok_len; i++) {
+        if (tok[i] == '_' || tok[i] == 'T' || tok[i] == 't') {
+            sep = tok + i;
+            break;
+        }
+    }
+    /* Also allow @yyyymmdd-hhmm / @mmdd-hhmm (single '-' followed by 4 digits or HH:MM) */
+    if (!sep) {
+        for (size_t i = 4; i < tok_len; i++) {
+            if (tok[i] == '-' && (i == 4 || i == 8)) {
+                size_t rem = tok_len - i - 1;
+                if (rem >= 4 && (rem == 4 || memchr(tok + i + 1, ':', rem) != NULL)) {
+                    sep = tok + i;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (sep) {
+        size_t dlen = (size_t)(sep - tok);
+        size_t tlen = tok_len - dlen - 1;
+        int y = 0, m = 0, d = 0, hh = 0, mm = 0;
+        if (parse_date_part(tok, dlen, cur_y, cur_m, cur_d, &y, &m, &d) &&
+            parse_time_part(sep + 1, tlen, &hh, &mm)) {
+            *out_has_date = true; *out_y = y; *out_m = m; *out_d = d;
+            *out_has_time = true; *out_h = hh; *out_min = mm;
+            return true;
+        }
+        return false;
+    }
+
+    /* Time-only with explicit colon: @HH:MM or @H:MM -> today + [HH:MM] */
+    if (memchr(tok, ':', tok_len) != NULL) {
+        int hh = 0, mm = 0;
+        if (parse_time_part(tok, tok_len, &hh, &mm)) {
+            *out_has_date = true; *out_y = cur_y; *out_m = cur_m; *out_d = cur_d;
+            *out_has_time = true; *out_h = hh; *out_min = mm;
+            return true;
+        }
+        return false;
+    }
+
+    /* Date-only (YYYYMMDD, YYYY-MM-DD, YYYY/MM/DD, MM/DD, MM-DD, or valid MMDD) */
+    int y = 0, m = 0, d = 0;
+    if (parse_date_part(tok, tok_len, cur_y, cur_m, cur_d, &y, &m, &d)) {
+        *out_has_date = true; *out_y = y; *out_m = m; *out_d = d;
+        return true;
+    }
+
+    /* Compact 4-digit time-only fallback (e.g. @1430, @0900, @0945) */
+    int hh = 0, mm = 0;
+    if (tok_len == 4 && parse_time_part(tok, tok_len, &hh, &mm)) {
+        *out_has_date = true; *out_y = cur_y; *out_m = cur_m; *out_d = cur_d;
+        *out_has_time = true; *out_h = hh; *out_min = mm;
+        return true;
+    }
+
+    return false;
+}
+
+static bool is_todo_heading_line(const char *s, size_t len)
+{
+    size_t i = 0;
+    while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+    size_t hashes = 0;
+    while (i < len && s[i] == '#') { hashes++; i++; }
+    if (hashes < 1 || hashes > 6) return false;
+    while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i + 4 > len) return false;
+    if (strncasecmp(s + i, "TODO", 4) != 0) return false;
+    i += 4;
+    if (i < len && !isspace((unsigned char)s[i]) && s[i] != ':' && s[i] != '#') {
+        return false;
+    }
+    return true;
+}
+
+static bool is_section_break_line(const char *s, size_t len)
+{
+    size_t i = 0;
+    while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i >= len) return false;
+    if (s[i] == '#') return true;
+    /* Horizontal rule: --- / *** / ___ */
+    char rc = s[i];
+    if (rc == '-' || rc == '*' || rc == '_') {
+        size_t cnt = 0;
+        for (size_t j = i; j < len; j++) {
+            if (s[j] == rc) cnt++;
+            else if (s[j] != ' ' && s[j] != '\t' && s[j] != '\r') return false;
+        }
+        if (cnt >= 3) return true;
+    }
+    return false;
+}
+
+static bool is_code_fence_line(const char *s, size_t len)
+{
+    size_t i = 0;
+    while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+    if (i + 3 > len) return false;
+    return (s[i] == '`' && s[i + 1] == '`' && s[i + 2] == '`') ||
+           (s[i] == '~' && s[i + 1] == '~' && s[i + 2] == '~');
+}
+
+size_t today_extract_todos_from_markdown(const char *utf8_src,
+                                         size_t src_len,
+                                         time_t now,
+                                         today_todo_entry_t *out_items,
+                                         size_t max_items)
+{
+    if (!utf8_src || src_len == 0) return 0;
+
+    struct tm ltm = {0};
+    if (now <= 0) now = time(NULL);
+    localtime_r(&now, &ltm);
+    int cur_y = ltm.tm_year + 1900;
+    int cur_m = ltm.tm_mon + 1;
+    int cur_d = ltm.tm_mday;
+    if (cur_y < 2000) { cur_y = 2026; cur_m = 1; cur_d = 1; }
+
+    size_t found = 0;
+    bool in_code = false;
+    bool in_todo = false;
+    size_t pos = 0;
+
+    while (pos < src_len) {
+        size_t line_start = pos;
+        const char *nl = (const char *)memchr(utf8_src + pos, '\n', src_len - pos);
+        size_t content_len = nl ? (size_t)(nl - (utf8_src + pos)) : (src_len - pos);
+        size_t line_end = nl ? (size_t)((nl - utf8_src) + 1) : src_len;
+        pos = line_end;
+
+        size_t trim_len = content_len;
+        if (trim_len > 0 && utf8_src[line_start + trim_len - 1] == '\r') trim_len--;
+        const char *line = utf8_src + line_start;
+
+        if (is_code_fence_line(line, trim_len)) {
+            in_code = !in_code;
+            continue;
+        }
+        if (in_code) continue;
+
+        if (is_todo_heading_line(line, trim_len)) {
+            in_todo = true;
+            continue;
+        }
+        if (in_todo && is_section_break_line(line, trim_len)) {
+            in_todo = false;
+            continue;
+        }
+        if (!in_todo) continue;
+
+        /* Match "- ", "- [ ] ", "- [x] ", "- [X] " */
+        size_t i = 0;
+        while (i < trim_len && (line[i] == ' ' || line[i] == '\t')) i++;
+        if (i + 2 > trim_len || line[i] != '-' || line[i + 1] != ' ') continue;
+        i += 2;
+        while (i < trim_len && (line[i] == ' ' || line[i] == '\t')) i++;
+
+        bool is_completed = false;
+        if (i + 3 <= trim_len && line[i] == '[' && line[i + 2] == ']' &&
+            (line[i + 1] == ' ' || line[i + 1] == 'x' || line[i + 1] == 'X') &&
+            (i + 3 == trim_len || line[i + 3] == ' ' || line[i + 3] == '\t')) {
+            is_completed = (line[i + 1] == 'x' || line[i + 1] == 'X');
+            i += 3;
+            while (i < trim_len && (line[i] == ' ' || line[i] == '\t')) i++;
+        }
+
+        if (i >= trim_len) continue; /* Empty bullet */
+
+        /* Copy body text to mutable buffer to scan and strip @due token */
+        char raw_body[TODAY_TITLE_MAX];
+        size_t blen = trim_len - i;
+        if (blen >= sizeof(raw_body)) blen = sizeof(raw_body) - 1;
+        memcpy(raw_body, line + i, blen);
+        raw_body[blen] = '\0';
+        str_trim_inplace(raw_body);
+        if (raw_body[0] == '\0') continue;
+
+        bool has_date = false, has_time = false;
+        int dy = 0, dm = 0, dd = 0, dh = 0, dmin = 0;
+        size_t tok_start = 0, tok_end = 0;
+        bool matched_tok = false;
+
+        for (size_t k = 0; raw_body[k] != '\0'; k++) {
+            if (raw_body[k] != '@') continue;
+            if (k > 0 && !isspace((unsigned char)raw_body[k - 1])) continue;
+            size_t e = k + 1;
+            while (raw_body[e] != '\0' && !isspace((unsigned char)raw_body[e])) e++;
+            /* Strip trailing ASCII punctuation like ',' or ')' if any */
+            size_t eff_e = e;
+            while (eff_e > k + 1 && (raw_body[eff_e - 1] == ',' || raw_body[eff_e - 1] == '.' ||
+                                     raw_body[eff_e - 1] == ')')) {
+                eff_e--;
+            }
+            if (parse_at_due_token(raw_body + k + 1, eff_e - (k + 1),
+                                   cur_y, cur_m, cur_d,
+                                   &has_date, &dy, &dm, &dd,
+                                   &has_time, &dh, &dmin)) {
+                tok_start = k;
+                tok_end = eff_e;
+                matched_tok = true;
+                break;
+            }
+        }
+
+        char clean_title[TODAY_TITLE_MAX];
+        if (matched_tok) {
+            size_t out_p = 0;
+            if (tok_start > 0) {
+                memcpy(clean_title, raw_body, tok_start);
+                out_p = tok_start;
+            }
+            /* Collapse whitespace around removed token */
+            while (out_p > 0 && isspace((unsigned char)clean_title[out_p - 1])) out_p--;
+            const char *after = raw_body + tok_end;
+            while (*after && isspace((unsigned char)*after)) after++;
+            if (out_p > 0 && *after != '\0' && out_p + 1 < sizeof(clean_title)) {
+                clean_title[out_p++] = ' ';
+            }
+            size_t alen = strlen(after);
+            if (out_p + alen >= sizeof(clean_title)) alen = sizeof(clean_title) - 1 - out_p;
+            memcpy(clean_title + out_p, after, alen);
+            clean_title[out_p + alen] = '\0';
+            str_trim_inplace(clean_title);
+        } else {
+            snprintf(clean_title, sizeof(clean_title), "%s", raw_body);
+        }
+
+        if (clean_title[0] == '\0') continue;
+
+        if (out_items && found < max_items) {
+            today_todo_entry_t *ent = &out_items[found];
+            memset(ent, 0, sizeof(*ent));
+            ent->line_start = line_start;
+            ent->line_end = line_end;
+            ent->is_completed = is_completed;
+            if (has_time && !extract_hhmm_bracket(clean_title, NULL, NULL, NULL, NULL)) {
+                snprintf(ent->title, sizeof(ent->title), "[%02d:%02d] %.170s", dh, dmin, clean_title);
+            } else {
+                snprintf(ent->title, sizeof(ent->title), "%s", clean_title);
+            }
+            if (has_date) {
+                snprintf(ent->due_rfc3339, sizeof(ent->due_rfc3339),
+                         "%04d-%02d-%02dT00:00:00.000Z", dy, dm, dd);
+            }
+        }
+        found++;
+    }
+
+    return found;
+}
+
+char *today_remove_pushed_todo_lines(const char *utf8_src,
+                                     size_t src_len,
+                                     const today_todo_entry_t *items,
+                                     size_t count,
+                                     size_t *out_len)
+{
+    if (!utf8_src) return NULL;
+    char *out = (char *)TODAY_MALLOC(src_len + 1);
+    if (!out) return NULL;
+
+    size_t src_pos = 0;
+    size_t dst_pos = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!items[i].pushed) continue;
+        size_t ls = items[i].line_start;
+        size_t le = items[i].line_end;
+        if (ls < src_pos || le > src_len || ls >= le) continue;
+        size_t keep = ls - src_pos;
+        if (keep > 0) {
+            memcpy(out + dst_pos, utf8_src + src_pos, keep);
+            dst_pos += keep;
+        }
+        src_pos = le;
+    }
+    if (src_pos < src_len) {
+        size_t rem = src_len - src_pos;
+        memcpy(out + dst_pos, utf8_src + src_pos, rem);
+        dst_pos += rem;
+    }
+    out[dst_pos] = '\0';
+    if (out_len) *out_len = dst_pos;
+    return out;
+}
+
+uint64_t today_seconds_until_next_3am(time_t now)
+{
+    if (now < 1700000000) return 0;
+    struct tm ltm = {0};
+    localtime_r(&now, &ltm);
+
+    struct tm target = ltm;
+    target.tm_hour = 3;
+    target.tm_min = 0;
+    target.tm_sec = 0;
+    target.tm_isdst = -1;
+    time_t t3 = mktime(&target);
+
+    /* Ensure at least 60s in the future to prevent immediate wakeup loops around 03:00 */
+    if (t3 <= now + 60) {
+        target.tm_mday += 1;
+        target.tm_hour = 3;
+        target.tm_min = 0;
+        target.tm_sec = 0;
+        target.tm_isdst = -1;
+        t3 = mktime(&target);
+    }
+    if (t3 <= now) return 86400ULL;
+    return (uint64_t)(t3 - now);
 }
 
 /* --- JSON State Serialization --- */
@@ -1529,6 +1976,134 @@ bool today_sync_run(const char *target_task_list,
     today_state_free(&prev_st);
     today_state_free(&fresh_st);
     return write_ok;
+}
+
+static esp_err_t create_google_task(const char *tasklist_id,
+                                    const today_todo_entry_t *ent,
+                                    char *out_err,
+                                    size_t err_len)
+{
+    if (!ent || !ent->title[0]) return ESP_ERR_INVALID_ARG;
+    const char *tl = (tasklist_id && tasklist_id[0]) ? tasklist_id : DEFAULT_TASK_LIST;
+
+    cJSON *body = cJSON_CreateObject();
+    if (!body) return ESP_ERR_NO_MEM;
+    cJSON_AddStringToObject(body, "title", ent->title);
+    if (ent->due_rfc3339[0] != '\0') {
+        cJSON_AddStringToObject(body, "due", ent->due_rfc3339);
+    }
+    if (ent->is_completed) {
+        cJSON_AddStringToObject(body, "status", "completed");
+    }
+    char *body_str = cJSON_PrintUnformatted(body);
+    cJSON_Delete(body);
+    if (!body_str) return ESP_ERR_NO_MEM;
+
+    char enc_tl[192] = {0};
+    url_encode(enc_tl, sizeof(enc_tl), tl);
+    char url[320];
+    snprintf(url, sizeof(url), TASKS_API_BASE "/lists/%s/tasks", enc_tl);
+
+    cJSON *resp = NULL;
+    int status = 0;
+    esp_err_t err = google_http_json_auth(HTTP_METHOD_POST, url, body_str,
+                                          &resp, &status, out_err, err_len);
+    free(body_str);
+    if (resp) cJSON_Delete(resp);
+    return err;
+}
+
+bool today_push_todos_from_markdown(const char *utf8_src,
+                                    size_t src_len,
+                                    const char *target_task_list,
+                                    today_sync_progress_cb_t progress_cb,
+                                    void *progress_ctx,
+                                    char **out_updated_md,
+                                    size_t *out_updated_len,
+                                    today_todo_push_summary_t *out_summary)
+{
+    if (out_updated_md) *out_updated_md = NULL;
+    if (out_updated_len) *out_updated_len = 0;
+    if (out_summary) memset(out_summary, 0, sizeof(*out_summary));
+
+    if (!utf8_src || src_len == 0) return false;
+    if (!google_auth_is_configured()) {
+        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "Google OAuth未設定");
+        return false;
+    }
+
+    today_todo_entry_t *items = (today_todo_entry_t *)TODAY_CALLOC(TODAY_MAX_PUSH_TODOS, sizeof(today_todo_entry_t));
+    if (!items) {
+        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "メモリ不足");
+        return false;
+    }
+
+    size_t total = today_extract_todos_from_markdown(utf8_src, src_len, time(NULL),
+                                                     items, TODAY_MAX_PUSH_TODOS);
+    size_t n = (total > TODAY_MAX_PUSH_TODOS) ? TODAY_MAX_PUSH_TODOS : total;
+    if (out_summary) out_summary->found_count = (int)n;
+    if (n == 0) {
+        free(items);
+        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "#TODO に対象行がありません");
+        return false;
+    }
+
+    /* Resolve target task list ID (empty setting -> @default) */
+    char dest_list_id[TODAY_LIST_ID_MAX] = DEFAULT_TASK_LIST;
+    if (target_task_list && str_has_non_ws(target_task_list)) {
+        char (*lids)[TODAY_LIST_ID_MAX] = TODAY_CALLOC(4, sizeof(*lids));
+        char (*ltitles)[TODAY_LIST_TITLE_MAX] = TODAY_CALLOC(4, sizeof(*ltitles));
+        if (lids && ltitles) {
+            char err_buf[64] = {0};
+            int lc = fetch_all_tasklists(lids, ltitles, 4, target_task_list, err_buf, sizeof(err_buf));
+            if (lc > 0 && lids[0][0] != '\0') {
+                snprintf(dest_list_id, sizeof(dest_list_id), "%s", lids[0]);
+            }
+        }
+        free(lids);
+        free(ltitles);
+    }
+
+    int pushed = 0;
+    int errs = 0;
+    char last_err[64] = {0};
+    for (size_t i = 0; i < n; i++) {
+        if (progress_cb) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "TODO送信中 (%u/%u)...", (unsigned)(i + 1), (unsigned)n);
+            progress_cb(msg, progress_ctx);
+        }
+        char api_err[64] = {0};
+        if (create_google_task(dest_list_id, &items[i], api_err, sizeof(api_err)) == ESP_OK) {
+            items[i].pushed = true;
+            pushed++;
+        } else {
+            errs++;
+            if (api_err[0] != '\0') {
+                snprintf(last_err, sizeof(last_err), "%s", api_err);
+            }
+            ESP_LOGW(TAG, "Failed to create task '%s': %s", items[i].title, api_err);
+        }
+    }
+
+    if (pushed > 0 && out_updated_md) {
+        size_t new_len = 0;
+        char *upd = today_remove_pushed_todo_lines(utf8_src, src_len, items, n, &new_len);
+        *out_updated_md = upd;
+        if (out_updated_len) *out_updated_len = new_len;
+    }
+
+    if (out_summary) {
+        out_summary->pushed_count = pushed;
+        out_summary->error_count = errs;
+        if (pushed == 0 && errs > 0) {
+            snprintf(out_summary->error_msg, sizeof(out_summary->error_msg),
+                     "%s", last_err[0] ? last_err : "Tasks API送信失敗");
+        }
+    }
+
+    free(items);
+    return (pushed > 0);
 }
 
 #endif /* !DECK_HOST_TEST */
