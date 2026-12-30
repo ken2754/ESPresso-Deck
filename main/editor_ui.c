@@ -104,7 +104,10 @@ editor_action_t editor_handle_key(editor_state_t *ed,
     /* Dedicated Japanese IME keys (ZMK Extended NKRO LANG1 / LANG2) & CapsLock */
     if (evt->key == KBD_KEY_LANG1) {
         char committed[32];
-        jp_input_set_mode(&ed->jp, JP_MODE_HIRAGANA, committed, sizeof(committed));
+        jp_input_mode_t next_mode = (ed->jp.mode == JP_MODE_HIRAGANA)
+                                        ? JP_MODE_KATAKANA
+                                        : JP_MODE_HIRAGANA;
+        jp_input_set_mode(&ed->jp, next_mode, committed, sizeof(committed));
         if (committed[0]) doc_buf_insert(&ed->doc, committed, strlen(committed));
         if (out_needs_redraw) *out_needs_redraw = true;
         return EDITOR_ACTION_NONE;

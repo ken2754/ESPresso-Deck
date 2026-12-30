@@ -301,6 +301,19 @@ static void test_editor_end_to_end(const char *font_path)
     assert(editor_handle_key(&ed, &save_evt, &redraw) == EDITOR_ACTION_SAVE);
     assert(!jp_input_has_preedit(&ed.jp));
 
+    /* LANG1 toggles Hiragana <-> Katakana; LANG2 forces ASCII; LANG1 from ASCII -> Hiragana */
+    assert(ed.jp.mode == JP_MODE_HIRAGANA);
+    kbd_event_t lang1 = { .key = KBD_KEY_LANG1 };
+    kbd_event_t lang2 = { .key = KBD_KEY_LANG2 };
+    editor_handle_key(&ed, &lang1, &redraw);
+    assert(ed.jp.mode == JP_MODE_KATAKANA);
+    editor_handle_key(&ed, &lang1, &redraw);
+    assert(ed.jp.mode == JP_MODE_HIRAGANA);
+    editor_handle_key(&ed, &lang2, &redraw);
+    assert(ed.jp.mode == JP_MODE_ASCII);
+    editor_handle_key(&ed, &lang1, &redraw);
+    assert(ed.jp.mode == JP_MODE_HIRAGANA);
+
     free(fb);
     editor_deinit(&ed);
     epd_jp_font_deinit();

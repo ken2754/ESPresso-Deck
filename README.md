@@ -38,7 +38,7 @@ Waveshare **ESP32-S3-ePaper-3.97**（800×480 SSD1677 / 16MB Flash / 8MB Octal P
 | キー | 動作 |
 |---|---|
 | `Ctrl+Space` / `CapsLock` | 入力モード切替 (`EN ↔ かな ↔ カナ`) |
-| `LANG1` / `LANG2` | 直接切替 (`かな` / `EN`、ZMK 拡張 NKRO 対応) |
+| `LANG1` / `LANG2` | `LANG1`: `かな`（`かな`中は`カナ`へトグル） / `LANG2`: `EN`（ZMK 拡張 NKRO 対応） |
 | `Ctrl+S` / `Ctrl+N` / `Ctrl+O` (`Esc`) | 手動保存 / 新規ノート作成 / ノート一覧 |
 | `Ctrl+M` | Markdown / テキストリーダー表示へ切替 |
 | `Ctrl+K` / `Ctrl+Shift+K` | Gemini 漢字変換メニュー（段落／全文） / カーソル段落の即変換 |
