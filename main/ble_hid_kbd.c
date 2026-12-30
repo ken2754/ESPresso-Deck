@@ -521,6 +521,19 @@ esp_err_t ble_hid_kbd_init(QueueHandle_t key_event_queue)
         return err;
     }
 
+    /* Must run esp_hidh_init() BEFORE setting ble_hs_cfg.sync_cb/reset_cb,
+     * because ESP-IDF v5.3 nimble_hidh.c overwrites both callbacks with stubs. */
+    esp_hidh_config_t hidh_cfg = {
+        .callback = hidh_event_cb,
+        .event_stack_size = 4096,
+        .callback_arg = NULL,
+    };
+    err = esp_hidh_init(&hidh_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_hidh_init failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
     /* Configure NimBLE security for ZMK Just-Works Secure Connections + Bonding */
     ble_hs_cfg.sync_cb = ble_on_sync;
     ble_hs_cfg.reset_cb = ble_on_reset;
@@ -533,17 +546,6 @@ esp_err_t ble_hid_kbd_init(QueueHandle_t key_event_queue)
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 
     ble_store_config_init();
-
-    esp_hidh_config_t hidh_cfg = {
-        .callback = hidh_event_cb,
-        .event_stack_size = 4096,
-        .callback_arg = NULL,
-    };
-    err = esp_hidh_init(&hidh_cfg);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_hidh_init failed: %s", esp_err_to_name(err));
-        return err;
-    }
 
     nimble_port_freertos_init(nimble_host_task);
     s_initialized = true;
