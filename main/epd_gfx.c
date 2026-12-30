@@ -1,5 +1,6 @@
 #include "epd_gfx.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -620,3 +621,56 @@ int epd_gfx_draw_text_wrapped(uint8_t *fb, int x, int y, int max_w, int max_y,
     }
     return cur_y;
 }
+
+int epd_gfx_draw_top_status(uint8_t *fb, int y, int bar_h,
+                            const char *ble_status, int bat_pct, bool is_charging)
+{
+    int w = epd_gfx_width();
+    const epd_font_t *f16 = epd_jp_font_get("jp_16_reg");
+    if (!fb || !f16) return w - 12;
+
+    bool compact = (w < 600);
+    int text_y = y + (bar_h - f16->line_height) / 2;
+    if (text_y < y + 2) text_y = y + 2;
+
+    /* 1. Battery badge on far right */
+    char bat[24];
+    if (compact) {
+        if (bat_pct >= 0) snprintf(bat, sizeof(bat), is_charging ? "+%d%%" : "%d%%", bat_pct);
+        else snprintf(bat, sizeof(bat), "--%%");
+    } else {
+        if (bat_pct >= 0) snprintf(bat, sizeof(bat), "BAT:%d%%", bat_pct);
+        else snprintf(bat, sizeof(bat), "BAT:--");
+    }
+    int bat_w = epd_gfx_measure_text(f16, bat) + 10;
+    int bat_x = w - bat_w - 8;
+    int pill_h = bar_h - 6;
+    if (pill_h < 18) pill_h = 18;
+    if (is_charging) {
+        epd_gfx_fill_rounded_rect(fb, bat_x, y + (bar_h - pill_h) / 2, bat_w, pill_h, 4, EPD_GFX_BLACK);
+        epd_gfx_draw_text(fb, bat_x + 5, text_y, bat, f16, EPD_GFX_WHITE);
+    } else {
+        epd_gfx_draw_text(fb, bat_x + 5, text_y, bat, f16, EPD_GFX_BLACK);
+    }
+
+    int right_edge = bat_x - 8;
+
+    /* 2. BLE / Sleep status to the left of battery (auto-abbreviated on portrait) */
+    if (ble_status && ble_status[0] != '\0') {
+        char ble_buf[48];
+        int max_ble_w = compact ? 116 : 230;
+        if (compact && strncmp(ble_status, "BLE:", 4) == 0) {
+            snprintf(ble_buf, sizeof(ble_buf), "BT:%s", ble_status + 4);
+        } else {
+            snprintf(ble_buf, sizeof(ble_buf), "%s", ble_status);
+        }
+        int bw = epd_gfx_measure_text(f16, ble_buf);
+        if (bw > max_ble_w) bw = max_ble_w;
+        right_edge -= bw;
+        epd_gfx_draw_text_truncated(fb, right_edge, text_y, bw, ble_buf, f16, EPD_GFX_BLACK);
+        right_edge -= 10;
+    }
+
+    return right_edge;
+}
+

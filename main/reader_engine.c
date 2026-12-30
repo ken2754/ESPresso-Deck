@@ -26,7 +26,8 @@ static void *rd_realloc(void *ptr, size_t sz) { return realloc(ptr, sz); }
 #endif
 
 #define READER_MARGIN_X         18
-#define READER_MARGIN_TOP       12
+#define READER_TOP_H            26
+#define READER_MARGIN_TOP       (READER_TOP_H + 8)
 #define READER_STATUS_H         28
 #define READER_LINE_GAP         5
 #define READER_QUOTE_INDENT     16
@@ -987,6 +988,25 @@ static void draw_run_slice(uint8_t *fb, int x, int y, const char *text, size_t l
     }
 }
 
+static void render_reader_top_header(uint8_t *fb,
+                                     const char *filename,
+                                     const char *ble_status,
+                                     int bat_pct,
+                                     bool is_charging)
+{
+    const epd_font_t *f16 = epd_jp_font_get("jp_16_reg");
+    if (!f16) return;
+
+    int w = epd_gfx_width();
+    epd_gfx_fill_rect(fb, 0, 0, w, READER_TOP_H, EPD_GFX_WHITE);
+    epd_gfx_hline(fb, 0, READER_TOP_H, w, EPD_GFX_BLACK);
+
+    int right_edge = epd_gfx_draw_top_status(fb, 0, READER_TOP_H, ble_status, bat_pct, is_charging);
+    if (filename && filename[0] != '\0' && right_edge > 30) {
+        epd_gfx_draw_text_truncated(fb, 10, 2, right_edge - 10, filename, f16, EPD_GFX_BLACK);
+    }
+}
+
 static void render_reader_status_bar(const reader_doc_t *rd,
                                      size_t page_idx,
                                      uint8_t *fb,
@@ -995,6 +1015,8 @@ static void render_reader_status_bar(const reader_doc_t *rd,
                                      int bat_pct,
                                      bool is_charging)
 {
+    render_reader_top_header(fb, filename, ble_status, bat_pct, is_charging);
+
     const epd_font_t *f16 = epd_jp_font_get("jp_16_reg");
     if (!f16) return;
 
@@ -1005,44 +1027,33 @@ static void render_reader_status_bar(const reader_doc_t *rd,
     epd_gfx_fill_rect(fb, 0, bar_y, w, READER_STATUS_H, EPD_GFX_WHITE);
     epd_gfx_hline(fb, 0, bar_y, w, EPD_GFX_BLACK);
 
-    /* Mode pill: [MD] or [TXT] */
+    /* Left: Mode pill [MD]/[TXT] + font size (+ compact hints on landscape) */
     const char *mode = rd->markdown_mode ? "MD" : "TXT";
     int pw = epd_gfx_measure_text(f16, mode) + 12;
     epd_gfx_fill_rounded_rect(fb, 8, bar_y + 3, pw, READER_STATUS_H - 6, 4, EPD_GFX_BLACK);
     epd_gfx_draw_text(fb, 14, bar_y + 5, mode, f16, EPD_GFX_WHITE);
 
-    /* Right: Battery + Page counter + BLE */
-    char bat[24];
-    snprintf(bat, sizeof(bat), (bat_pct >= 0) ? "BAT:%d%%" : "BAT:--", bat_pct);
-    int bat_w = epd_gfx_measure_text(f16, bat) + 10;
-    int bat_x = w - bat_w - 8;
-    if (is_charging) {
-        epd_gfx_fill_rounded_rect(fb, bat_x, bar_y + 3, bat_w, READER_STATUS_H - 6, 4, EPD_GFX_BLACK);
-        epd_gfx_draw_text(fb, bat_x + 5, bar_y + 5, bat, f16, EPD_GFX_WHITE);
-    } else {
-        epd_gfx_draw_text(fb, bat_x + 5, bar_y + 5, bat, f16, EPD_GFX_BLACK);
-    }
-
-    int right_edge = bat_x - 8;
+    /* Right: Page counter & progress % */
     size_t pages = reader_doc_page_count(rd);
     int pct = (pages <= 1) ? 100 : (int)(((page_idx + 1) * 100U) / pages);
     char pg[32];
     snprintf(pg, sizeof(pg), "P.%u/%u (%d%%)", (unsigned)(page_idx + 1), (unsigned)pages, pct);
     int pg_w = epd_gfx_measure_text(f16, pg);
-    right_edge -= pg_w;
+    int right_edge = w - pg_w - 10;
     epd_gfx_draw_text(fb, right_edge, bar_y + 5, pg, f16, EPD_GFX_BLACK);
     right_edge -= 10;
 
-    if (ble_status && ble_status[0] != '\0' && w >= 600) {
-        int bw = epd_gfx_measure_text(f16, ble_status);
-        right_edge -= bw;
-        epd_gfx_draw_text(fb, right_edge, bar_y + 5, ble_status, f16, EPD_GFX_BLACK);
-        right_edge -= 10;
+    static const int k_font_px[3] = { 16, 20, 24 };
+    int fpx = (rd->body_font_idx >= 0 && rd->body_font_idx < 3) ? k_font_px[rd->body_font_idx] : 20;
+    char linfo[64];
+    if (w >= 640) {
+        snprintf(linfo, sizeof(linfo), "%dpx  e:編集 m:MD/TXT ^G:同期 Esc:一覧", fpx);
+    } else {
+        snprintf(linfo, sizeof(linfo), "%dpx  e:編集 m:切替", fpx);
     }
-
     int left_x = 8 + pw + 8;
-    if (filename && right_edge - left_x > 20) {
-        epd_gfx_draw_text_truncated(fb, left_x, bar_y + 5, right_edge - left_x, filename, f16, EPD_GFX_BLACK);
+    if (right_edge - left_x > 20) {
+        epd_gfx_draw_text_truncated(fb, left_x, bar_y + 5, right_edge - left_x, linfo, f16, EPD_GFX_BLACK);
     }
 }
 

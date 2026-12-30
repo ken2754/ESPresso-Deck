@@ -4,7 +4,19 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <time.h>
+
+#ifndef DECK_HOST_TEST
 #include "esp_err.h"
+#else
+typedef int esp_err_t;
+#define ESP_OK                  0
+#define ESP_FAIL               -1
+#define ESP_ERR_NO_MEM          0x101
+#define ESP_ERR_INVALID_ARG     0x102
+#define ESP_ERR_INVALID_STATE   0x103
+#define ESP_ERR_INVALID_SIZE    0x104
+#define ESP_ERR_NOT_FOUND       0x105
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -17,6 +29,8 @@ extern "C" {
 #define SD_META_DIR         SD_MOUNT_POINT "/.meta"
 
 #define SD_FILENAME_MAX     128
+#define SD_REL_PATH_MAX     192
+#define SD_MAX_DIR_DEPTH    4   /* Matches GDRIVE_MAX_DEPTH */
 
 typedef struct {
     char name[SD_FILENAME_MAX];
@@ -26,14 +40,80 @@ typedef struct {
     bool is_markdown;
 } sd_file_entry_t;
 
+/* --------------------------------------------------------------------------
+ * Pure / host-testable path & sorting helpers
+ * -------------------------------------------------------------------------- */
+
+/**
+ * @brief Return directory depth of a relative path under /sdcard/notes
+ *        ("" -> 0, "work" -> 1, "a/b/c/d" -> 4).
+ */
+int sd_storage_path_depth(const char *rel_dir);
+
+/**
+ * @brief Validate ASCII-only filename or folder name:
+ *        [A-Za-z0-9_-] (plus '.' when allow_dot==true; rejects leading/trailing '.', "..").
+ */
+bool sd_storage_validate_ascii_name(const char *name, bool allow_dot);
+
+/**
+ * @brief Normalize & validate an ASCII document filename, keeping orig_name's extension
+ *        (.md or .txt) if input omits it.
+ */
+bool sd_storage_normalize_doc_name(const char *input,
+                                   const char *orig_name,
+                                   char *out_name,
+                                   size_t out_cap);
+
+/**
+ * @brief Sort entries in-place: directories first (mtime desc, name asc),
+ *        then documents (mtime desc, name asc).
+ */
+void sd_storage_sort_entries_mtime_desc(sd_file_entry_t *entries, size_t count);
+
+/* --------------------------------------------------------------------------
+ * Filesystem operations (POSIX-compatible; SD init/mount only on ESP-IDF)
+ * -------------------------------------------------------------------------- */
+
+#ifndef DECK_HOST_TEST
 esp_err_t sd_storage_init(void);
 void sd_storage_deinit(void);
 bool sd_storage_is_mounted(void);
+#endif
 
 esp_err_t sd_storage_ensure_dir(const char *path);
 
 /**
- * @brief List .md / .txt files and subdirectories under dir_path (sorted: dirs first, then name).
+ * @brief Create a new directory; returns ESP_ERR_INVALID_STATE if it already exists.
+ */
+esp_err_t sd_storage_create_dir(const char *full_path);
+
+/**
+ * @brief Check whether dir_path is an empty directory (no entries other than "." / "..").
+ */
+bool sd_storage_is_dir_empty(const char *dir_path);
+
+/**
+ * @brief Remove dir_path ONLY if it is a completely empty directory.
+ */
+esp_err_t sd_storage_remove_empty_dir(const char *dir_path);
+
+/**
+ * @brief Rename or move a file/directory without overwriting an existing destination.
+ */
+esp_err_t sd_storage_rename_entry(const char *old_path, const char *new_path);
+
+/**
+ * @brief List all directories under root_dir up to SD_MAX_DIR_DEPTH (entry 0 is "" for root).
+ */
+esp_err_t sd_storage_list_all_dirs(const char *root_dir,
+                                   char (*out_rel_dirs)[SD_REL_PATH_MAX],
+                                   size_t max_dirs,
+                                   size_t *out_count);
+
+/**
+ * @brief List .md / .txt files and subdirectories under dir_path
+ *        (sorted: directories first, then descending by mtime).
  */
 esp_err_t sd_storage_list_notes(const char *dir_path,
                                 sd_file_entry_t *out_entries,

@@ -6,7 +6,8 @@
 #include <string.h>
 
 #define EDITOR_MARGIN_X     16
-#define EDITOR_MARGIN_TOP   10
+#define EDITOR_TOP_H        26
+#define EDITOR_MARGIN_TOP   (EDITOR_TOP_H + 6)
 #define EDITOR_STATUS_H     28
 #define EDITOR_LINE_GAP     4
 #define EDITOR_MAX_VLINES   2048
@@ -323,6 +324,30 @@ static uint32_t doc_utf8_at(const doc_buffer_t *doc, size_t *pos, size_t total_l
     return '?';
 }
 
+static void render_top_header(const editor_state_t *ed,
+                              uint8_t *fb,
+                              const char *ble_status,
+                              int bat_pct,
+                              bool is_charging)
+{
+    const epd_font_t *f16 = epd_jp_font_get("jp_16_reg");
+    if (!f16) return;
+
+    int w = epd_gfx_width();
+    epd_gfx_fill_rect(fb, 0, 0, w, EDITOR_TOP_H, EPD_GFX_WHITE);
+    epd_gfx_hline(fb, 0, EDITOR_TOP_H, w, EPD_GFX_BLACK);
+
+    int right_edge = epd_gfx_draw_top_status(fb, 0, EDITOR_TOP_H, ble_status, bat_pct, is_charging);
+
+    char title[144];
+    snprintf(title, sizeof(title), "%s%s",
+             ed->filename, doc_buf_is_dirty(&ed->doc) ? "*" : "");
+    int avail_w = right_edge - 10;
+    if (avail_w > 20) {
+        epd_gfx_draw_text_truncated(fb, 10, 2, avail_w, title, f16, EPD_GFX_BLACK);
+    }
+}
+
 static void render_status_bar(const editor_state_t *ed,
                               uint8_t *fb,
                               int64_t now_us,
@@ -330,6 +355,8 @@ static void render_status_bar(const editor_state_t *ed,
                               int bat_pct,
                               bool is_charging)
 {
+    render_top_header(ed, fb, ble_status, bat_pct, is_charging);
+
     const epd_font_t *f16 = epd_jp_font_get("jp_16_reg");
     if (!f16) return;
 
@@ -348,38 +375,29 @@ static void render_status_bar(const editor_state_t *ed,
 
     int left_x = 8 + pill_w + 8;
 
-    /* Right side: BLE + Battery */
-    char bat_buf[24];
-    if (bat_pct >= 0) snprintf(bat_buf, sizeof(bat_buf), "BAT:%d%%", bat_pct);
-    else snprintf(bat_buf, sizeof(bat_buf), "BAT:--");
-    int bat_w = epd_gfx_measure_text(f16, bat_buf) + 10;
-    int bat_x = w - bat_w - 8;
-    if (is_charging) {
-        epd_gfx_fill_rounded_rect(fb, bat_x, bar_y + 3, bat_w, EDITOR_STATUS_H - 6, 4, EPD_GFX_BLACK);
-        epd_gfx_draw_text(fb, bat_x + 5, bar_y + 5, bat_buf, f16, EPD_GFX_WHITE);
+    /* Right side: Font size (+ compact shortcuts on landscape) */
+    static const int k_font_px[3] = { 16, 20, 24 };
+    int fpx = (ed->font_size_idx >= 0 && ed->font_size_idx < 3) ? k_font_px[ed->font_size_idx] : 24;
+    char rbuf[64];
+    if (w >= 640) {
+        snprintf(rbuf, sizeof(rbuf), "^K:変換 ^G:同期 ^M:読  %dpx", fpx);
     } else {
-        epd_gfx_draw_text(fb, bat_x + 5, bar_y + 5, bat_buf, f16, EPD_GFX_BLACK);
+        snprintf(rbuf, sizeof(rbuf), "%dpx", fpx);
     }
+    int rw = epd_gfx_measure_text(f16, rbuf);
+    int right_edge = w - rw - 10;
+    epd_gfx_draw_text(fb, right_edge, bar_y + 5, rbuf, f16, EPD_GFX_BLACK);
+    right_edge -= 10;
 
-    int right_edge = bat_x - 8;
-    if (ble_status && ble_status[0] != '\0') {
-        int bw = epd_gfx_measure_text(f16, ble_status);
-        right_edge -= bw;
-        epd_gfx_draw_text(fb, right_edge, bar_y + 5, ble_status, f16, EPD_GFX_BLACK);
-        right_edge -= 10;
-    }
-
-    /* Center/Left info: Toast or Filename + Line/Col/CharCount */
-    char info[224];
+    /* Center/Left info: Toast or Line/Col/CharCount */
+    char info[128];
     if (ed->toast[0] != '\0' && now_us < ed->toast_until_us) {
         snprintf(info, sizeof(info), "%s", ed->toast);
     } else {
         size_t line = 1, col = 1;
         doc_buf_cursor_line_col(&ed->doc, &line, &col);
         size_t chars = doc_buf_utf8_char_count(&ed->doc);
-        snprintf(info, sizeof(info), "%s%s  L%u:C%u (%u字)",
-                 ed->filename,
-                 doc_buf_is_dirty(&ed->doc) ? "*" : "",
+        snprintf(info, sizeof(info), "L%u:C%u (%u字)",
                  (unsigned)line, (unsigned)col, (unsigned)chars);
     }
     int avail_w = right_edge - left_x;

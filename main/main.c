@@ -58,7 +58,16 @@ typedef enum {
     OVERLAY_NONE = 0,
     OVERLAY_GEMINI_MENU,
     OVERLAY_GEMINI_CONFIRM,
+    OVERLAY_NAME_INPUT,
+    OVERLAY_MOVE_FOLDER,
+    OVERLAY_DELETE_CONFIRM,
 } app_overlay_t;
+
+typedef enum {
+    NAME_OP_NEW_DIR = 0,
+    NAME_OP_RENAME_FILE,
+    NAME_OP_RENAME_DIR,
+} name_op_t;
 
 typedef struct {
     uint8_t view;          /* app_view_t to restore on wakeup (READER or FILE_LIST) */
@@ -90,16 +99,31 @@ static bool s_reader_raw_mode = false;
 
 static app_view_t s_view = APP_VIEW_EDITOR;
 static app_overlay_t s_overlay = OVERLAY_NONE;
+static char s_current_rel_dir[SD_REL_PATH_MAX] = {0};
 static sd_file_entry_t s_files[FILE_LIST_MAX_ITEMS];
 static size_t s_file_count = 0;
 static int s_file_cursor = 0;
+
+/* File manager modal states (ASCII rename / new folder / move / empty-dir delete) */
+static name_op_t s_name_op = NAME_OP_NEW_DIR;
+static char s_name_orig[SD_FILENAME_MAX] = {0};
+static char s_name_input[84] = {0};
+static size_t s_name_len = 0;
+
+static char s_move_file_name[SD_FILENAME_MAX] = {0};
+static char s_move_dirs[32][SD_REL_PATH_MAX];
+static size_t s_move_dir_count = 0;
+static int s_move_dir_cursor = 0;
+
+static char s_del_dir_name[SD_FILENAME_MAX] = {0};
 
 /* In-memory rollback snapshot for Gemini Kanji conversion */
 static char *s_kanji_rollback_buf = NULL;
 static size_t s_kanji_rollback_len = 0;
 static size_t s_kanji_rollback_cursor = 0;
 
-/* Transient status banner (used across Editor/Reader/File List for Drive sync) */
+/* Transient status banner (used across Editor/Reader/File List for Drive sync & file ops) */
+static char s_banner_title[48] = "Google Drive 双方向同期";
 static char s_sync_banner[96] = {0};
 static int64_t s_sync_banner_until_us = 0;
 
@@ -300,6 +324,57 @@ static void leave_reader_to_editor(void)
     s_view = APP_VIEW_EDITOR;
 }
 
+static void show_banner(const char *title, const char *msg, int64_t duration_us)
+{
+    if (title && title[0]) {
+        strncpy(s_banner_title, title, sizeof(s_banner_title) - 1);
+        s_banner_title[sizeof(s_banner_title) - 1] = '\0';
+    }
+    if (msg && msg[0]) {
+        strncpy(s_sync_banner, msg, sizeof(s_sync_banner) - 1);
+        s_sync_banner[sizeof(s_sync_banner) - 1] = '\0';
+        s_sync_banner_until_us = esp_timer_get_time() + duration_us;
+    } else {
+        s_sync_banner[0] = '\0';
+        s_sync_banner_until_us = 0;
+    }
+}
+
+static void build_current_abs_dir(char *out, size_t cap)
+{
+    if (s_current_rel_dir[0] != '\0') {
+        snprintf(out, cap, "%s/%s", SD_NOTES_DIR, s_current_rel_dir);
+    } else {
+        snprintf(out, cap, "%s", SD_NOTES_DIR);
+    }
+}
+
+static void build_current_item_path(const char *name, char *out, size_t cap)
+{
+    char dir_abs[224];
+    build_current_abs_dir(dir_abs, sizeof(dir_abs));
+    snprintf(out, cap, "%s/%s", dir_abs, name);
+}
+
+static int file_list_prefix_rows(void)
+{
+    return (s_current_rel_dir[0] != '\0') ? 2 : 1; /* [+] New Note, plus [..] if inside subfolder */
+}
+
+static int file_list_total_rows(void)
+{
+    return file_list_prefix_rows() + (int)s_file_count;
+}
+
+static const sd_file_entry_t *file_list_selected_entry(void)
+{
+    int pfx = file_list_prefix_rows();
+    if (s_file_cursor >= pfx && (size_t)(s_file_cursor - pfx) < s_file_count) {
+        return &s_files[s_file_cursor - pfx];
+    }
+    return NULL;
+}
+
 static void create_new_note(void)
 {
     clear_kanji_rollback();
@@ -319,8 +394,8 @@ static void create_new_note(void)
         snprintf(fname, sizeof(fname), "note_%llu.md", (unsigned long long)(esp_timer_get_time() / 1000000ULL));
     }
 
-    char full[256];
-    snprintf(full, sizeof(full), "%s/%s", SD_NOTES_DIR, fname);
+    char full[448];
+    build_current_item_path(fname, full, sizeof(full));
 
     doc_buf_clear(&s_editor.doc);
     editor_set_file(&s_editor, fname, full);
@@ -335,8 +410,8 @@ static void open_note_entry(const sd_file_entry_t *ent, bool open_in_reader)
     if (s_view == APP_VIEW_READER) save_reader_bookmark();
     if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
 
-    char full[256];
-    snprintf(full, sizeof(full), "%s/%s", SD_NOTES_DIR, ent->name);
+    char full[448];
+    build_current_item_path(ent->name, full, sizeof(full));
 
     char *buf = NULL;
     size_t len = 0;
@@ -359,11 +434,48 @@ static void refresh_file_list(void)
 {
     s_file_count = 0;
     if (sd_storage_is_mounted()) {
-        sd_storage_list_notes(SD_NOTES_DIR, s_files, FILE_LIST_MAX_ITEMS, &s_file_count);
+        char cur_abs[256];
+        build_current_abs_dir(cur_abs, sizeof(cur_abs));
+        if (sd_storage_list_notes(cur_abs, s_files, FILE_LIST_MAX_ITEMS, &s_file_count) != ESP_OK &&
+            s_current_rel_dir[0] != '\0') {
+            /* Fallback to root if current subfolder no longer exists (e.g. after remote sync) */
+            s_current_rel_dir[0] = '\0';
+            sd_storage_list_notes(SD_NOTES_DIR, s_files, FILE_LIST_MAX_ITEMS, &s_file_count);
+        }
     }
-    if (s_file_cursor > (int)s_file_count) {
-        s_file_cursor = (int)s_file_count;
+    int max_idx = file_list_total_rows() - 1;
+    if (max_idx < 0) max_idx = 0;
+    if (s_file_cursor > max_idx) s_file_cursor = max_idx;
+}
+
+static void navigate_into_dir(const char *dir_name)
+{
+    if (!dir_name || dir_name[0] == '\0') return;
+    if (sd_storage_path_depth(s_current_rel_dir) >= SD_MAX_DIR_DEPTH) {
+        show_banner("フォルダ制限", "移動できるのは最大4階層までです", 2500000LL);
+        return;
     }
+    char next_rel[384];
+    int n = (s_current_rel_dir[0] != '\0')
+                ? snprintf(next_rel, sizeof(next_rel), "%s/%s", s_current_rel_dir, dir_name)
+                : snprintf(next_rel, sizeof(next_rel), "%s", dir_name);
+    if (n <= 0 || (size_t)n >= sizeof(s_current_rel_dir)) {
+        show_banner("フォルダ制限", "パスが長すぎます", 2500000LL);
+        return;
+    }
+    memcpy(s_current_rel_dir, next_rel, (size_t)n + 1);
+    s_file_cursor = 0;
+    refresh_file_list();
+}
+
+static void navigate_parent_dir(void)
+{
+    if (s_current_rel_dir[0] == '\0') return;
+    char *slash = strrchr(s_current_rel_dir, '/');
+    if (slash) *slash = '\0';
+    else s_current_rel_dir[0] = '\0';
+    s_file_cursor = 0;
+    refresh_file_list();
 }
 
 static void render_overlay_banner(const char *line1, const char *line2)
@@ -374,9 +486,9 @@ static void render_overlay_banner(const char *line1, const char *line2)
 
     int w = epd_gfx_width();
     int h = epd_gfx_height();
-    int box_w = w - 48;
+    int box_w = w - 40;
     int box_h = 68;
-    int bx = 24;
+    int bx = 20;
     int by = h - 28 - box_h - 10;
 
     epd_gfx_fill_rounded_rect(s_draw_fb, bx, by, box_w, box_h, 6, EPD_GFX_WHITE);
@@ -389,69 +501,203 @@ static void render_overlay_banner(const char *line1, const char *line2)
     }
 }
 
-static void render_file_list_view(void)
+static void render_name_input_modal(void)
+{
+    const epd_font_t *f20b = epd_jp_font_get("jp_20_bold");
+    const epd_font_t *f20  = epd_jp_font_get("jp_20_reg");
+    const epd_font_t *f16  = epd_jp_font_get("jp_16_reg");
+    if (!f20b || !f20 || !f16) return;
+
+    int w = epd_gfx_width();
+    int h = epd_gfx_height();
+    int box_w = (w > 540) ? 500 : (w - 32);
+    int box_h = 136;
+    int bx = (w - box_w) / 2;
+    int by = (h - box_h) / 2;
+
+    epd_gfx_fill_rounded_rect(s_draw_fb, bx, by, box_w, box_h, 8, EPD_GFX_WHITE);
+    epd_gfx_rounded_rect(s_draw_fb, bx, by, box_w, box_h, 8, EPD_GFX_BLACK);
+    epd_gfx_rounded_rect(s_draw_fb, bx + 1, by + 1, box_w - 2, box_h - 2, 7, EPD_GFX_BLACK);
+
+    const char *title = "新規フォルダ作成 (英数/-/_)";
+    if (s_name_op == NAME_OP_RENAME_FILE) title = "文書名変更 (英数/-/_/.)";
+    else if (s_name_op == NAME_OP_RENAME_DIR) title = "フォルダ名変更 (英数/-/_)";
+    epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + 14, box_w - 32, title, f20b, EPD_GFX_BLACK);
+
+    int fx = bx + 16;
+    int fy = by + 50;
+    int fw = box_w - 32;
+    int fh = 38;
+    epd_gfx_fill_rect(s_draw_fb, fx, fy, fw, fh, EPD_GFX_WHITE);
+    epd_gfx_rect(s_draw_fb, fx, fy, fw, fh, EPD_GFX_BLACK);
+
+    char disp[96];
+    snprintf(disp, sizeof(disp), "%s_", s_name_input);
+    epd_gfx_draw_text_truncated(s_draw_fb, fx + 8, fy + 5, fw - 16, disp, f20, EPD_GFX_BLACK);
+
+    epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + 100, box_w - 32,
+                                "[Enter] 確定   [BS] 1文字削除   [Esc] キャンセル", f16, EPD_GFX_BLACK);
+}
+
+static void render_move_folder_modal(void)
+{
+    const epd_font_t *f20b = epd_jp_font_get("jp_20_bold");
+    const epd_font_t *f20  = epd_jp_font_get("jp_20_reg");
+    const epd_font_t *f16  = epd_jp_font_get("jp_16_reg");
+    if (!f20b || !f20 || !f16) return;
+
+    int w = epd_gfx_width();
+    int h = epd_gfx_height();
+    int box_w = (w > 560) ? 520 : (w - 32);
+    int max_rows = (h > 600) ? 10 : 6;
+    int row_h = f20->line_height + 6;
+    int box_h = 48 + max_rows * row_h + 36;
+    if (box_h > h - 48) box_h = h - 48;
+    int bx = (w - box_w) / 2;
+    int by = (h - box_h) / 2;
+
+    epd_gfx_fill_rounded_rect(s_draw_fb, bx, by, box_w, box_h, 8, EPD_GFX_WHITE);
+    epd_gfx_rounded_rect(s_draw_fb, bx, by, box_w, box_h, 8, EPD_GFX_BLACK);
+    epd_gfx_rounded_rect(s_draw_fb, bx + 1, by + 1, box_w - 2, box_h - 2, 7, EPD_GFX_BLACK);
+
+    char hdr[192];
+    snprintf(hdr, sizeof(hdr), "移動先選択: %s", s_move_file_name);
+    epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + 12, box_w - 32, hdr, f20b, EPD_GFX_BLACK);
+    epd_gfx_hline(s_draw_fb, bx + 12, by + 44, box_w - 24, EPD_GFX_BLACK);
+
+    int list_y = by + 50;
+    int start = 0;
+    if (s_move_dir_cursor >= max_rows) start = s_move_dir_cursor - max_rows + 1;
+
+    for (int i = start; i < (int)s_move_dir_count && i < start + max_rows; i++) {
+        bool sel = (i == s_move_dir_cursor);
+        if (sel) {
+            epd_gfx_fill_rounded_rect(s_draw_fb, bx + 14, list_y, box_w - 28, row_h - 2, 4, EPD_GFX_BLACK);
+        }
+        char dlabel[224];
+        bool is_cur = (strcmp(s_move_dirs[i], s_current_rel_dir) == 0);
+        if (s_move_dirs[i][0] == '\0') {
+            snprintf(dlabel, sizeof(dlabel), "/ (ルート)%s", is_cur ? " [現在]" : "");
+        } else {
+            snprintf(dlabel, sizeof(dlabel), "/%s%s", s_move_dirs[i], is_cur ? " [現在]" : "");
+        }
+        epd_gfx_draw_text_truncated(s_draw_fb, bx + 22, list_y + 2, box_w - 44, dlabel, f20,
+                                    sel ? EPD_GFX_WHITE : EPD_GFX_BLACK);
+        list_y += row_h;
+    }
+
+    epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + box_h - 28, box_w - 32,
+                                "[↑↓/jk] 選択   [Enter] 移動   [Esc] キャンセル", f16, EPD_GFX_BLACK);
+}
+
+static void format_entry_mtime(time_t mtime, bool compact, char *out, size_t cap)
+{
+    if (mtime >= 1700000000) {
+        struct tm tm;
+        localtime_r(&mtime, &tm);
+        if (compact) {
+            snprintf(out, cap, "%02d/%02d %02d:%02d",
+                     tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
+        } else {
+            snprintf(out, cap, "%02d/%02d/%02d %02d:%02d",
+                     (tm.tm_year + 1900) % 100, tm.tm_mon + 1, tm.tm_mday,
+                     tm.tm_hour, tm.tm_min);
+        }
+    } else {
+        snprintf(out, cap, "%s", compact ? "--/-- --:--" : "--/--/-- --:--");
+    }
+}
+
+static void render_file_list_view(const char *ble_status, int bat_pct, bool is_charging)
 {
     epd_gfx_clear(s_draw_fb, EPD_GFX_WHITE);
 
     const epd_font_t *f24b = epd_jp_font_get("jp_24_bold");
+    const epd_font_t *f20b = epd_jp_font_get("jp_20_bold");
     const epd_font_t *f20  = epd_jp_font_get("jp_20_reg");
     const epd_font_t *f16  = epd_jp_font_get("jp_16_reg");
     int w = epd_gfx_width();
     int h = epd_gfx_height();
-    int y = 14;
+    bool compact = (w < 600);
 
-    if (f24b) {
-        epd_gfx_draw_text(s_draw_fb, 16, y, "ESPresso-Deck  ノート一覧", f24b, EPD_GFX_BLACK);
-        y += f24b->line_height + 6;
-        epd_gfx_hline(s_draw_fb, 16, y, w - 32, EPD_GFX_BLACK);
-        y += 8;
+    /* Top Title Bar: Left = Title / Current Path, Right = BLE + Battery */
+    int header_h = compact ? 30 : 36;
+    int right_edge = epd_gfx_draw_top_status(s_draw_fb, 0, header_h, ble_status, bat_pct, is_charging);
+    const epd_font_t *hdr_font = compact ? f20b : f24b;
+    if (hdr_font) {
+        char title[224];
+        if (s_current_rel_dir[0] != '\0') {
+            snprintf(title, sizeof(title), "/%s", s_current_rel_dir);
+        } else {
+            snprintf(title, sizeof(title), "%s", compact ? "ノート一覧" : "ESPresso-Deck  ノート一覧");
+        }
+        int ty = (header_h - hdr_font->line_height) / 2;
+        if (ty < 2) ty = 2;
+        if (right_edge > 24) {
+            epd_gfx_draw_text_truncated(s_draw_fb, 12, ty, right_edge - 12, title, hdr_font, EPD_GFX_BLACK);
+        }
     }
+    epd_gfx_hline(s_draw_fb, 0, header_h, w, EPD_GFX_BLACK);
+
+    int y = header_h + 6;
+    int footer_h = 26;
 
     if (f20) {
-        int row_h = f20->line_height + 10;
-        int max_rows = (h - y - 34) / row_h;
+        int row_h = f20->line_height + 8;
+        int max_rows = (h - y - footer_h - 4) / row_h;
         if (max_rows < 1) max_rows = 1;
 
-        int total_items = (int)s_file_count + 1;
+        int pfx = file_list_prefix_rows();
+        int total_items = file_list_total_rows();
         int start = 0;
         if (s_file_cursor >= max_rows) start = s_file_cursor - max_rows + 1;
 
         for (int i = start; i < total_items && i < start + max_rows; i++) {
             bool selected = (i == s_file_cursor);
+            uint8_t fg = selected ? EPD_GFX_WHITE : EPD_GFX_BLACK;
             if (selected) {
-                epd_gfx_fill_rounded_rect(s_draw_fb, 14, y, w - 28, row_h - 2, 4, EPD_GFX_BLACK);
+                epd_gfx_fill_rounded_rect(s_draw_fb, 10, y, w - 20, row_h - 2, 4, EPD_GFX_BLACK);
             }
 
-            char label[192];
             if (i == 0) {
-                snprintf(label, sizeof(label), "[+] 新規ノート作成");
+                epd_gfx_draw_text_truncated(s_draw_fb, 18, y + 3, w - 36,
+                                            "[+] 新規ノート作成", f20, fg);
+            } else if (pfx == 2 && i == 1) {
+                epd_gfx_draw_text_truncated(s_draw_fb, 18, y + 3, w - 36,
+                                            "[..] 上のフォルダへ", f20, fg);
             } else {
-                const sd_file_entry_t *e = &s_files[i - 1];
-                if (e->is_dir) snprintf(label, sizeof(label), "[DIR] %s", e->name);
-                else snprintf(label, sizeof(label), "%s  (%u B)", e->name, (unsigned)e->size);
-            }
+                const sd_file_entry_t *e = &s_files[i - pfx];
+                int name_max_w = w - 36;
+                if (f16) {
+                    char ts[24];
+                    format_entry_mtime(e->mtime, compact, ts, sizeof(ts));
+                    int tsw = epd_gfx_measure_text(f16, ts);
+                    int ts_x = w - 18 - tsw;
+                    int ts_y = y + (row_h - f16->line_height) / 2;
+                    epd_gfx_draw_text(s_draw_fb, ts_x, ts_y, ts, f16, fg);
+                    name_max_w = ts_x - 28;
+                }
 
-            epd_gfx_draw_text_truncated(s_draw_fb, 24, y + 4, w - 48, label, f20,
-                                        selected ? EPD_GFX_WHITE : EPD_GFX_BLACK);
+                char label[160];
+                if (e->is_dir) snprintf(label, sizeof(label), "[DIR] %s", e->name);
+                else snprintf(label, sizeof(label), "%s", e->name);
+                if (name_max_w > 24) {
+                    epd_gfx_draw_text_truncated(s_draw_fb, 18, y + 3, name_max_w, label, f20, fg);
+                }
+            }
             y += row_h;
         }
     }
 
+    /* Bottom Hint Bar (only shortcuts; BLE & Battery live in Top-Right header) */
     if (f16) {
-        int bar_y = h - 28;
-        epd_gfx_fill_rect(s_draw_fb, 0, bar_y, w, 28, EPD_GFX_WHITE);
+        int bar_y = h - footer_h;
+        epd_gfx_fill_rect(s_draw_fb, 0, bar_y, w, footer_h, EPD_GFX_WHITE);
         epd_gfx_hline(s_draw_fb, 0, bar_y, w, EPD_GFX_BLACK);
-        char ble[48];
-        format_ble_status(ble, sizeof(ble));
-        char left[128];
-        snprintf(left, sizeof(left), "Enter:編集 r:読 g:Drive同期 長押:UP=同期/PUSH=BLE | %s", ble);
-        epd_gfx_draw_text_truncated(s_draw_fb, 10, bar_y + 5, w - 110, left, f16, EPD_GFX_BLACK);
-
-        int pct = pmic_get_battery_percentage();
-        char bat[24];
-        snprintf(bat, sizeof(bat), (pct >= 0) ? "BAT:%d%%" : "BAT:--", pct);
-        int bw = epd_gfx_measure_text(f16, bat) + 10;
-        epd_gfx_draw_text(s_draw_fb, w - bw - 8, bar_y + 5, bat, f16, EPD_GFX_BLACK);
+        const char *hints = compact
+            ? "Ret:開 r:読 n:名 m:移 f:+D d:消 g:同期"
+            : "Enter:開 r:読 BS:上 n:改名 m:移動 f:新Dir d:空削除 g:同期 ^R:回転";
+        epd_gfx_draw_text_truncated(s_draw_fb, 10, bar_y + 4, w - 20, hints, f16, EPD_GFX_BLACK);
     }
 }
 
@@ -464,7 +710,16 @@ static void render_ui(bool force_full)
     bool chg = pmic_is_charging();
 
     if (s_view == APP_VIEW_FILE_LIST) {
-        render_file_list_view();
+        render_file_list_view(ble, bat, chg);
+        if (s_overlay == OVERLAY_NAME_INPUT) {
+            render_name_input_modal();
+        } else if (s_overlay == OVERLAY_MOVE_FOLDER) {
+            render_move_folder_modal();
+        } else if (s_overlay == OVERLAY_DELETE_CONFIRM) {
+            char msg[224];
+            snprintf(msg, sizeof(msg), "'%s' を削除しますか？  [Enter] 削除  [Esc] 取消", s_del_dir_name);
+            render_overlay_banner("空フォルダ削除の確認", msg);
+        }
     } else if (s_view == APP_VIEW_READER) {
         reader_doc_render_page(&s_reader, s_reader_page, s_draw_fb,
                                s_editor.filename, ble, bat, chg);
@@ -483,7 +738,7 @@ static void render_ui(bool force_full)
     }
 
     if (s_sync_banner[0] != '\0' && now < s_sync_banner_until_us) {
-        render_overlay_banner("Google Drive 双方向同期", s_sync_banner);
+        render_overlay_banner(s_banner_title[0] ? s_banner_title : "通知", s_sync_banner);
     } else if (s_sync_banner[0] != '\0') {
         s_sync_banner[0] = '\0';
     }
@@ -615,14 +870,7 @@ static void run_gemini_conversion(bool whole_document)
 
 static void set_sync_banner(const char *msg, int64_t duration_us)
 {
-    if (msg && msg[0]) {
-        strncpy(s_sync_banner, msg, sizeof(s_sync_banner) - 1);
-        s_sync_banner[sizeof(s_sync_banner) - 1] = '\0';
-        s_sync_banner_until_us = esp_timer_get_time() + duration_us;
-    } else {
-        s_sync_banner[0] = '\0';
-        s_sync_banner_until_us = 0;
-    }
+    show_banner("Google Drive 双方向同期", msg, duration_us);
 }
 
 static void gdrive_progress_cb(const char *status_msg, void *ctx)
@@ -1029,13 +1277,267 @@ static void enter_deep_sleep(void)
     esp_deep_sleep_start();
 }
 
+/* ---------- File Manager Actions (Rename, Folder Create/Move/Empty Delete) ---------- */
+
+static void select_entry_by_name(const char *name)
+{
+    if (!name || name[0] == '\0') return;
+    int pfx = file_list_prefix_rows();
+    for (size_t i = 0; i < s_file_count; i++) {
+        if (strcmp(s_files[i].name, name) == 0) {
+            s_file_cursor = pfx + (int)i;
+            return;
+        }
+    }
+}
+
+static void sync_editor_path_after_rename_file(const char *old_full,
+                                               const char *new_name,
+                                               const char *new_full)
+{
+    if (strcmp(s_editor.full_path, old_full) == 0) {
+        editor_set_file(&s_editor, new_name, new_full);
+    }
+}
+
+static void sync_editor_path_after_rename_dir(const char *old_dir_full,
+                                              const char *new_dir_full)
+{
+    size_t old_len = strlen(old_dir_full);
+    if (strncmp(s_editor.full_path, old_dir_full, old_len) == 0 &&
+        s_editor.full_path[old_len] == '/') {
+        char updated[512];
+        int n = snprintf(updated, sizeof(updated), "%s%s",
+                         new_dir_full, s_editor.full_path + old_len);
+        if (n > 0 && (size_t)n < sizeof(s_editor.full_path)) {
+            char fname_copy[SD_FILENAME_MAX];
+            strncpy(fname_copy, s_editor.filename, sizeof(fname_copy) - 1);
+            fname_copy[sizeof(fname_copy) - 1] = '\0';
+            editor_set_file(&s_editor, fname_copy, updated);
+        }
+    }
+}
+
+static void open_name_input_modal(name_op_t op, const char *orig_name)
+{
+    if (!sd_storage_is_mounted()) {
+        show_banner("ファイル操作", "SD未マウントのため実行できません", 2500000LL);
+        return;
+    }
+    if (op == NAME_OP_NEW_DIR && sd_storage_path_depth(s_current_rel_dir) >= SD_MAX_DIR_DEPTH) {
+        show_banner("フォルダ作成制限", "フォルダは最大4階層まで作成できます", 2800000LL);
+        return;
+    }
+
+    s_name_op = op;
+    s_name_orig[0] = '\0';
+    if (orig_name && orig_name[0] != '\0') {
+        strncpy(s_name_orig, orig_name, sizeof(s_name_orig) - 1);
+        s_name_orig[sizeof(s_name_orig) - 1] = '\0';
+    }
+
+    if (op == NAME_OP_NEW_DIR) {
+        s_name_input[0] = '\0';
+        s_name_len = 0;
+    } else {
+        snprintf(s_name_input, sizeof(s_name_input), "%.*s",
+                 (int)(sizeof(s_name_input) - 1), s_name_orig);
+        s_name_len = strlen(s_name_input);
+    }
+    s_overlay = OVERLAY_NAME_INPUT;
+}
+
+static void commit_name_input_modal(void)
+{
+    s_overlay = OVERLAY_NONE;
+
+    if (s_name_op == NAME_OP_NEW_DIR) {
+        if (!sd_storage_validate_ascii_name(s_name_input, false)) {
+            show_banner("フォルダ名エラー", "英数字と - _ のみ使用できます (空不可)", 3000000LL);
+            return;
+        }
+        char full[448];
+        build_current_item_path(s_name_input, full, sizeof(full));
+        esp_err_t err = sd_storage_create_dir(full);
+        if (err == ESP_OK) {
+            refresh_file_list();
+            select_entry_by_name(s_name_input);
+            show_banner("フォルダ作成", "新規フォルダを作成しました", 2000000LL);
+        } else if (err == ESP_ERR_INVALID_STATE) {
+            show_banner("フォルダ作成", "同名のフォルダまたはファイルが既に存在します", 3000000LL);
+        } else {
+            show_banner("フォルダ作成", "フォルダの作成に失敗しました", 3000000LL);
+        }
+        return;
+    }
+
+    if (s_name_op == NAME_OP_RENAME_FILE) {
+        char norm[SD_FILENAME_MAX];
+        if (!sd_storage_normalize_doc_name(s_name_input, s_name_orig, norm, sizeof(norm))) {
+            show_banner("文書名エラー", "英数字と - _ . のみ使用できます", 3000000LL);
+            return;
+        }
+        if (strcmp(norm, s_name_orig) == 0) return;
+
+        char old_full[448];
+        char new_full[448];
+        build_current_item_path(s_name_orig, old_full, sizeof(old_full));
+        build_current_item_path(norm, new_full, sizeof(new_full));
+
+        esp_err_t err = sd_storage_rename_entry(old_full, new_full);
+        if (err == ESP_OK) {
+            sync_editor_path_after_rename_file(old_full, norm, new_full);
+            refresh_file_list();
+            select_entry_by_name(norm);
+            show_banner("文書名変更", "文書名を変更しました", 2000000LL);
+        } else if (err == ESP_ERR_INVALID_STATE) {
+            show_banner("文書名変更", "同名のファイルが既に存在します", 3000000LL);
+        } else {
+            show_banner("文書名変更", "文書名の変更に失敗しました", 3000000LL);
+        }
+        return;
+    }
+
+    if (s_name_op == NAME_OP_RENAME_DIR) {
+        if (!sd_storage_validate_ascii_name(s_name_input, false)) {
+            show_banner("フォルダ名エラー", "英数字と - _ のみ使用できます (空不可)", 3000000LL);
+            return;
+        }
+        if (strcmp(s_name_input, s_name_orig) == 0) return;
+
+        char old_full[448];
+        char new_full[448];
+        build_current_item_path(s_name_orig, old_full, sizeof(old_full));
+        build_current_item_path(s_name_input, new_full, sizeof(new_full));
+
+        esp_err_t err = sd_storage_rename_entry(old_full, new_full);
+        if (err == ESP_OK) {
+            sync_editor_path_after_rename_dir(old_full, new_full);
+            refresh_file_list();
+            select_entry_by_name(s_name_input);
+            show_banner("フォルダ名変更", "フォルダ名を変更しました", 2000000LL);
+        } else if (err == ESP_ERR_INVALID_STATE) {
+            show_banner("フォルダ名変更", "同名のフォルダが既に存在します", 3000000LL);
+        } else {
+            show_banner("フォルダ名変更", "フォルダ名の変更に失敗しました", 3000000LL);
+        }
+    }
+}
+
+static void open_move_folder_modal(const sd_file_entry_t *ent)
+{
+    if (!ent || ent->is_dir) return;
+    if (!sd_storage_is_mounted()) {
+        show_banner("フォルダ移動", "SD未マウントのため実行できません", 2500000LL);
+        return;
+    }
+
+    s_move_dir_count = 0;
+    if (sd_storage_list_all_dirs(SD_NOTES_DIR, s_move_dirs, 32, &s_move_dir_count) != ESP_OK ||
+        s_move_dir_count <= 1) {
+        show_banner("フォルダ移動", "移動先フォルダがありません (f でフォルダ作成)", 3000000LL);
+        return;
+    }
+
+    strncpy(s_move_file_name, ent->name, sizeof(s_move_file_name) - 1);
+    s_move_file_name[sizeof(s_move_file_name) - 1] = '\0';
+
+    s_move_dir_cursor = 0;
+    for (size_t i = 0; i < s_move_dir_count; i++) {
+        if (strcmp(s_move_dirs[i], s_current_rel_dir) == 0) {
+            s_move_dir_cursor = (int)i;
+            break;
+        }
+    }
+    s_overlay = OVERLAY_MOVE_FOLDER;
+}
+
+static void commit_move_folder_modal(void)
+{
+    s_overlay = OVERLAY_NONE;
+    if (s_move_dir_cursor < 0 || (size_t)s_move_dir_cursor >= s_move_dir_count) return;
+
+    const char *dst_rel = s_move_dirs[s_move_dir_cursor];
+    if (strcmp(dst_rel, s_current_rel_dir) == 0) {
+        show_banner("フォルダ移動", "現在と同じフォルダです", 1800000LL);
+        return;
+    }
+
+    char old_full[448];
+    char new_full[448];
+    build_current_item_path(s_move_file_name, old_full, sizeof(old_full));
+    if (dst_rel[0] != '\0') {
+        snprintf(new_full, sizeof(new_full), "%s/%s/%s", SD_NOTES_DIR, dst_rel, s_move_file_name);
+    } else {
+        snprintf(new_full, sizeof(new_full), "%s/%s", SD_NOTES_DIR, s_move_file_name);
+    }
+
+    esp_err_t err = sd_storage_rename_entry(old_full, new_full);
+    if (err == ESP_OK) {
+        sync_editor_path_after_rename_file(old_full, s_move_file_name, new_full);
+        refresh_file_list();
+        show_banner("フォルダ移動", "ドキュメントを移動しました", 2000000LL);
+    } else if (err == ESP_ERR_INVALID_STATE) {
+        show_banner("フォルダ移動", "移動先に同名ファイルが存在します", 3000000LL);
+    } else {
+        show_banner("フォルダ移動", "ファイルの移動に失敗しました", 3000000LL);
+    }
+}
+
+static void open_delete_dir_modal(const sd_file_entry_t *ent)
+{
+    if (!ent || !ent->is_dir) return;
+    if (!sd_storage_is_mounted()) {
+        show_banner("フォルダ削除", "SD未マウントのため実行できません", 2500000LL);
+        return;
+    }
+
+    char dir_full[448];
+    build_current_item_path(ent->name, dir_full, sizeof(dir_full));
+    if (!sd_storage_is_dir_empty(dir_full)) {
+        show_banner("フォルダ削除不可", "中身が空のフォルダのみ削除できます", 2800000LL);
+        return;
+    }
+
+    strncpy(s_del_dir_name, ent->name, sizeof(s_del_dir_name) - 1);
+    s_del_dir_name[sizeof(s_del_dir_name) - 1] = '\0';
+    s_overlay = OVERLAY_DELETE_CONFIRM;
+}
+
+static void commit_delete_dir_modal(void)
+{
+    s_overlay = OVERLAY_NONE;
+
+    char dir_full[448];
+    build_current_item_path(s_del_dir_name, dir_full, sizeof(dir_full));
+    esp_err_t err = sd_storage_remove_empty_dir(dir_full);
+    if (err == ESP_OK) {
+        refresh_file_list();
+        show_banner("フォルダ削除", "空フォルダを削除しました", 2000000LL);
+    } else if (err == ESP_ERR_INVALID_STATE) {
+        show_banner("フォルダ削除不可", "中身が空のフォルダのみ削除できます", 2800000LL);
+    } else {
+        show_banner("フォルダ削除", "フォルダの削除に失敗しました", 3000000LL);
+    }
+}
+
 static void handle_file_list_select(bool force_reader)
 {
+    int pfx = file_list_prefix_rows();
     if (s_file_cursor == 0) {
         create_new_note();
-    } else if (s_file_cursor - 1 < (int)s_file_count) {
-        bool open_reader = force_reader || (!ble_hid_kbd_is_connected());
-        open_note_entry(&s_files[s_file_cursor - 1], open_reader);
+    } else if (pfx == 2 && s_file_cursor == 1) {
+        navigate_parent_dir();
+    } else {
+        const sd_file_entry_t *ent = file_list_selected_entry();
+        if (ent) {
+            if (ent->is_dir) {
+                navigate_into_dir(ent->name);
+            } else {
+                bool open_reader = force_reader || (!ble_hid_kbd_is_connected());
+                open_note_entry(ent, open_reader);
+            }
+        }
     }
     render_ui(false);
 }
@@ -1152,7 +1654,88 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
         return;
     }
 
-    /* Handle active Gemini modal overlays first */
+    /* Dismiss transient status banner on any interactive key press */
+    if (s_sync_banner[0] != '\0') {
+        s_sync_banner[0] = '\0';
+        s_sync_banner_until_us = 0;
+        *out_need_render = true;
+    }
+
+    /* Handle active File Manager modal overlays */
+    if (s_overlay == OVERLAY_NAME_INPUT) {
+        if (evt->key == KBD_KEY_ESC) {
+            s_overlay = OVERLAY_NONE;
+            *out_need_render = true;
+            return;
+        }
+        if (evt->key == KBD_KEY_ENTER) {
+            commit_name_input_modal();
+            *out_need_render = true;
+            return;
+        }
+        if (evt->key == KBD_KEY_BACKSPACE) {
+            if (s_name_len > 0) {
+                s_name_input[--s_name_len] = '\0';
+                *out_need_render = true;
+            }
+            return;
+        }
+        if (evt->key == KBD_KEY_CHAR &&
+            (evt->modifiers & (KBD_MOD_CTRL | KBD_MOD_ALT | KBD_MOD_GUI)) == 0) {
+            char c = evt->ascii;
+            bool allow_dot = (s_name_op == NAME_OP_RENAME_FILE);
+            bool ok = (c >= 'A' && c <= 'Z') ||
+                      (c >= 'a' && c <= 'z') ||
+                      (c >= '0' && c <= '9') ||
+                      (c == '_') || (c == '-') ||
+                      (allow_dot && c == '.');
+            if (ok && s_name_len < 80) {
+                s_name_input[s_name_len++] = c;
+                s_name_input[s_name_len] = '\0';
+                *out_need_render = true;
+            }
+        }
+        return;
+    }
+
+    if (s_overlay == OVERLAY_MOVE_FOLDER) {
+        if (evt->key == KBD_KEY_ESC) {
+            s_overlay = OVERLAY_NONE;
+            *out_need_render = true;
+            return;
+        }
+        if (evt->key == KBD_KEY_ENTER) {
+            commit_move_folder_modal();
+            *out_need_render = true;
+            return;
+        }
+        if (s_move_dir_count > 0) {
+            if (evt->key == KBD_KEY_UP || (evt->key == KBD_KEY_CHAR && evt->ascii == 'k')) {
+                s_move_dir_cursor = (s_move_dir_cursor + (int)s_move_dir_count - 1) % (int)s_move_dir_count;
+                *out_need_render = true;
+            } else if (evt->key == KBD_KEY_DOWN || (evt->key == KBD_KEY_CHAR && evt->ascii == 'j')) {
+                s_move_dir_cursor = (s_move_dir_cursor + 1) % (int)s_move_dir_count;
+                *out_need_render = true;
+            }
+        }
+        return;
+    }
+
+    if (s_overlay == OVERLAY_DELETE_CONFIRM) {
+        if (evt->key == KBD_KEY_ESC) {
+            s_overlay = OVERLAY_NONE;
+            *out_need_render = true;
+            return;
+        }
+        if (evt->key == KBD_KEY_ENTER) {
+            commit_delete_dir_modal();
+            *out_need_render = true;
+            return;
+        }
+        return;
+    }
+
+    /* Handle active Gemini modal overlays */
     if (s_overlay == OVERLAY_GEMINI_MENU) {
         if (evt->key == KBD_KEY_ESC) {
             s_overlay = OVERLAY_NONE;
@@ -1196,7 +1779,33 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
     }
 
     if (s_view == APP_VIEW_FILE_LIST) {
-        int total = (int)s_file_count + 1;
+        bool ctrl = (evt->modifiers & KBD_MOD_CTRL) != 0;
+        if (ctrl && evt->key == KBD_KEY_CHAR) {
+            char lc = (evt->ascii >= 'A' && evt->ascii <= 'Z') ? (char)(evt->ascii + 32) : evt->ascii;
+            if (lc == 'r') {
+                epd_rotation_t cur = epd_gfx_get_rotation();
+                epd_gfx_set_rotation(cur == EPD_ROT_LANDSCAPE_90 ? EPD_ROT_PORTRAIT_0 : EPD_ROT_LANDSCAPE_90);
+                *out_need_render = true;
+                *out_force_full = true;
+                return;
+            } else if (lc == 'l') {
+                *out_need_render = true;
+                *out_force_full = true;
+                return;
+            } else if (lc == 'g') {
+                run_gdrive_sync();
+                return;
+            } else if (lc == 'n') {
+                create_new_note();
+                *out_need_render = true;
+                return;
+            }
+        }
+
+        int total = file_list_total_rows();
+        if (total < 1) total = 1;
+        const sd_file_entry_t *sel = file_list_selected_entry();
+
         if (evt->key == KBD_KEY_UP || (evt->key == KBD_KEY_CHAR && evt->ascii == 'k')) {
             s_file_cursor = (s_file_cursor + total - 1) % total;
             *out_need_render = true;
@@ -1205,8 +1814,43 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
             *out_need_render = true;
         } else if (evt->key == KBD_KEY_ENTER) {
             handle_file_list_select(false);
+        } else if (evt->key == KBD_KEY_BACKSPACE || evt->key == KBD_KEY_LEFT ||
+                   (evt->key == KBD_KEY_CHAR && evt->ascii == 'h')) {
+            if (s_current_rel_dir[0] != '\0') {
+                navigate_parent_dir();
+                *out_need_render = true;
+            }
+        } else if (evt->key == KBD_KEY_RIGHT || (evt->key == KBD_KEY_CHAR && evt->ascii == 'l')) {
+            if (sel && sel->is_dir) {
+                navigate_into_dir(sel->name);
+                *out_need_render = true;
+            }
         } else if (evt->key == KBD_KEY_CHAR && evt->ascii == 'r') {
             handle_file_list_select(true);
+        } else if (evt->key == KBD_KEY_F2 || (evt->key == KBD_KEY_CHAR && evt->ascii == 'n')) {
+            if (sel) {
+                open_name_input_modal(sel->is_dir ? NAME_OP_RENAME_DIR : NAME_OP_RENAME_FILE, sel->name);
+                *out_need_render = true;
+            }
+        } else if (evt->key == KBD_KEY_CHAR && evt->ascii == 'f') {
+            open_name_input_modal(NAME_OP_NEW_DIR, "");
+            *out_need_render = true;
+        } else if (evt->key == KBD_KEY_CHAR && evt->ascii == 'm') {
+            if (sel && !sel->is_dir) {
+                open_move_folder_modal(sel);
+                *out_need_render = true;
+            } else if (sel && sel->is_dir) {
+                show_banner("フォルダ移動", "移動はドキュメントのみ対応しています", 2500000LL);
+                *out_need_render = true;
+            }
+        } else if (evt->key == KBD_KEY_CHAR && evt->ascii == 'd') {
+            if (sel && sel->is_dir) {
+                open_delete_dir_modal(sel);
+                *out_need_render = true;
+            } else if (sel) {
+                show_banner("削除不可", "削除できるのは空フォルダのみです", 2500000LL);
+                *out_need_render = true;
+            }
         } else if (evt->key == KBD_KEY_CHAR && (evt->ascii == 'g' || evt->ascii == 'G')) {
             run_gdrive_sync();
         } else if (evt->key == KBD_KEY_ESC) {
@@ -1296,33 +1940,47 @@ static void handle_button_event(const input_event_t *evt)
 
     switch (evt->type) {
         case INPUT_EVENT_ROTARY_UP:
-            if (s_view == APP_VIEW_FILE_LIST) {
-                int total = (int)s_file_count + 1;
-                s_file_cursor = (s_file_cursor + total - 1) % total;
-                render_ui(false);
+            if (s_view == APP_VIEW_FILE_LIST && s_overlay == OVERLAY_MOVE_FOLDER) {
+                if (s_move_dir_count > 0) {
+                    s_move_dir_cursor = (s_move_dir_cursor + (int)s_move_dir_count - 1) % (int)s_move_dir_count;
+                    render_ui(false);
+                }
+            } else if (s_view == APP_VIEW_FILE_LIST && s_overlay == OVERLAY_NONE) {
+                int total = file_list_total_rows();
+                if (total > 0) {
+                    s_file_cursor = (s_file_cursor + total - 1) % total;
+                    render_ui(false);
+                }
             } else if (s_view == APP_VIEW_READER) {
                 if (s_reader_page > 0) { s_reader_page--; render_ui(false); }
-            } else {
+            } else if (s_view == APP_VIEW_EDITOR) {
                 for (int i = 0; i < 4; i++) doc_buf_move_up(&s_editor.doc);
                 render_ui(false);
             }
             break;
 
         case INPUT_EVENT_ROTARY_DOWN:
-            if (s_view == APP_VIEW_FILE_LIST) {
-                int total = (int)s_file_count + 1;
-                s_file_cursor = (s_file_cursor + 1) % total;
-                render_ui(false);
+            if (s_view == APP_VIEW_FILE_LIST && s_overlay == OVERLAY_MOVE_FOLDER) {
+                if (s_move_dir_count > 0) {
+                    s_move_dir_cursor = (s_move_dir_cursor + 1) % (int)s_move_dir_count;
+                    render_ui(false);
+                }
+            } else if (s_view == APP_VIEW_FILE_LIST && s_overlay == OVERLAY_NONE) {
+                int total = file_list_total_rows();
+                if (total > 0) {
+                    s_file_cursor = (s_file_cursor + 1) % total;
+                    render_ui(false);
+                }
             } else if (s_view == APP_VIEW_READER) {
                 if (s_reader_page + 1 < reader_doc_page_count(&s_reader)) { s_reader_page++; render_ui(false); }
-            } else {
+            } else if (s_view == APP_VIEW_EDITOR) {
                 for (int i = 0; i < 4; i++) doc_buf_move_down(&s_editor.doc);
                 render_ui(false);
             }
             break;
 
         case INPUT_EVENT_ROTARY_UP_LONG:
-            if (s_view == APP_VIEW_FILE_LIST) {
+            if (s_view == APP_VIEW_FILE_LIST && s_overlay == OVERLAY_NONE) {
                 run_gdrive_sync();
             } else if (s_view == APP_VIEW_READER) {
                 int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
@@ -1343,7 +2001,15 @@ static void handle_button_event(const input_event_t *evt)
 
         case INPUT_EVENT_ROTARY_PUSH_TAP:
             if (s_view == APP_VIEW_FILE_LIST) {
-                handle_file_list_select(false);
+                if (s_overlay == OVERLAY_MOVE_FOLDER) {
+                    commit_move_folder_modal();
+                    render_ui(false);
+                } else if (s_overlay != OVERLAY_NONE) {
+                    s_overlay = OVERLAY_NONE;
+                    render_ui(false);
+                } else {
+                    handle_file_list_select(false);
+                }
             } else if (s_view == APP_VIEW_READER) {
                 save_reader_bookmark();
                 refresh_file_list();
@@ -1457,6 +2123,21 @@ void app_main(void)
     ESP_ERROR_CHECK(editor_init(&s_editor) ? ESP_OK : ESP_ERR_NO_MEM);
     reader_doc_init(&s_reader);
 
+    if (has_saved_sess && saved_sess.full_path[0] != '\0') {
+        size_t notes_len = strlen(SD_NOTES_DIR);
+        if (strncmp(saved_sess.full_path, SD_NOTES_DIR "/", notes_len + 1) == 0) {
+            const char *rel = saved_sess.full_path + notes_len + 1;
+            const char *last_slash = strrchr(rel, '/');
+            if (last_slash && last_slash > rel) {
+                size_t dlen = (size_t)(last_slash - rel);
+                if (dlen < sizeof(s_current_rel_dir)) {
+                    memcpy(s_current_rel_dir, rel, dlen);
+                    s_current_rel_dir[dlen] = '\0';
+                }
+            }
+        }
+    }
+
     refresh_file_list();
     bool doc_loaded = false;
     if (has_saved_sess && saved_sess.full_path[0] != '\0' && sd_storage_is_mounted()) {
@@ -1467,12 +2148,7 @@ void app_main(void)
             free(buf);
             editor_set_file(&s_editor, saved_sess.filename, saved_sess.full_path);
             doc_loaded = true;
-            for (size_t i = 0; i < s_file_count; i++) {
-                if (strcmp(s_files[i].name, saved_sess.filename) == 0) {
-                    s_file_cursor = (int)(i + 1);
-                    break;
-                }
-            }
+            select_entry_by_name(saved_sess.filename);
             ESP_LOGI(TAG, "Restored session doc '%s' (saved view=%u)",
                      saved_sess.filename, (unsigned)saved_sess.view);
         }

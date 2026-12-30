@@ -79,6 +79,14 @@ int epd_gfx_draw_text_wrapped(uint8_t *fb, int x, int y, int max_w, int max_y,
                               const epd_font_t *font, uint8_t color,
                               bool ellipsis_on_overflow);
 
+/**
+ * @brief Draw right-aligned BLE + Battery status inside a header bar [y .. y+bar_h),
+ *        automatically abbreviating on narrow portrait screens (< 600px).
+ * @return Leftmost X edge usable by the title on the left (with padding already subtracted).
+ */
+int epd_gfx_draw_top_status(uint8_t *fb, int y, int bar_h,
+                            const char *ble_status, int bat_pct, bool is_charging);
+
 #ifdef __cplusplus
 }
 #endif
