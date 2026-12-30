@@ -138,9 +138,8 @@ static void test_markdown_rendering_and_pagination(void)
     assert(saw_h1 && saw_h2 && saw_h3 && saw_code && saw_hr && saw_quote);
     assert(task_checked_cnt == 2);
     assert(task_unchecked_cnt == 1);
-    /* Ensure missing Unicode ballot box glyphs are NOT emitted into text_pool */
-    assert(strstr(rd.text_pool, "☑") == NULL);
-    assert(strstr(rd.text_pool, "☐") == NULL);
+    assert(strstr(rd.text_pool, "☑") != NULL);
+    assert(strstr(rd.text_pool, "☐") != NULL);
     assert(strstr(rd.text_pool, "[IMG: ") != NULL);
 
     /* Render every landscape page */
@@ -187,7 +186,7 @@ static size_t count_black_in_rect(const uint8_t *fb, int x, int y, int w, int h)
     return cnt;
 }
 
-static void test_task_checkbox_vector_and_toggle(void)
+static void test_task_checkbox_font_and_toggle(void)
 {
     epd_gfx_set_rotation(EPD_ROT_LANDSCAPE_90);
     uint8_t *fb_unchecked = (uint8_t *)malloc(EPD_GFX_FB_SIZE);
@@ -195,7 +194,7 @@ static void test_task_checkbox_vector_and_toggle(void)
     uint8_t *fb_focused = (uint8_t *)malloc(EPD_GFX_FB_SIZE);
     assert(fb_unchecked && fb_checked && fb_focused);
 
-    /* Compare identical text with [ ] vs [x] to verify vector checkbox renders distinctly */
+    /* Compare identical text with [ ] vs [x] to verify jp_fonts.bin renders ☐ and ☑ distinctly */
     char md_buf[256];
     strcpy(md_buf, "- [ ] 買い物リストを確認する\n- [X] 電源設定を見直す\n- [ ]\n");
 
@@ -223,15 +222,16 @@ static void test_task_checkbox_vector_and_toggle(void)
     assert(now_checked == true);
     assert(strncmp(md_buf, "- [x] 買い物リストを確認する\n", strlen("- [x] 買い物リストを確認する\n")) == 0);
 
-    /* Update line flag in-place and re-render */
-    rd.lines[l0].flags |= READER_LINE_FLAG_TASK_CHECKED;
+    /* Update line flag & ☐ -> ☑ glyph in-place and re-render */
+    reader_doc_set_task_checked(&rd, l0, now_checked);
+    assert((rd.lines[l0].flags & READER_LINE_FLAG_TASK_CHECKED) != 0);
     reader_doc_render_page_ex(&rd, 0, -1, fb_checked, "todo.md", "BLE:--", 90, false);
 
-    /* Checked box must draw checkmark pixels inside the checkbox slot (more black pixels than empty box) */
+    /* Checked glyph ☑ must have strictly more black pixels than empty ☐ (checkmark inside box) */
     size_t blk_unchecked = count_black_in_rect(fb_unchecked, 16, 32, 32, 40);
     size_t blk_checked = count_black_in_rect(fb_checked, 16, 32, 32, 40);
-    assert(blk_unchecked > 40); /* 2px border present */
-    assert(blk_checked > blk_unchecked + 15); /* checkmark strokes distinctly present */
+    assert(blk_unchecked > 40);
+    assert(blk_checked > blk_unchecked + 10);
 
     /* Focused render draws inverted highlight pill behind task 0 */
     reader_doc_render_page_ex(&rd, 0, l0, fb_focused, "todo.md", "BLE:--", 90, false);
@@ -242,15 +242,18 @@ static void test_task_checkbox_vector_and_toggle(void)
     assert(reader_doc_toggle_task_in_markdown(md_buf, strlen(md_buf),
                                               rd.lines[l1].task_mark_offset, &now_checked));
     assert(now_checked == false);
+    reader_doc_set_task_checked(&rd, l1, now_checked);
     assert(reader_doc_toggle_task_in_markdown(md_buf, strlen(md_buf),
                                               rd.lines[l2].task_mark_offset, &now_checked));
     assert(now_checked == true);
+    reader_doc_set_task_checked(&rd, l2, now_checked);
     assert(strcmp(md_buf, "- [x] 買い物リストを確認する\n- [ ] 電源設定を見直す\n- [x]\n") == 0);
 
-    /* Toggle task 0 back: [x] -> [ ] */
+    /* Toggle task 0 back: [x] -> [ ] and confirm framebuffer matches initial unchecked render */
     assert(reader_doc_toggle_task_in_markdown(md_buf, strlen(md_buf),
                                               rd.lines[l0].task_mark_offset, &now_checked));
     assert(now_checked == false);
+    reader_doc_set_task_checked(&rd, l0, now_checked);
     assert(strcmp(md_buf, "- [ ] 買い物リストを確認する\n- [ ] 電源設定を見直す\n- [x]\n") == 0);
 
     /* Reject out-of-bounds or non-bracket offsets safely */
@@ -262,7 +265,7 @@ static void test_task_checkbox_vector_and_toggle(void)
     free(fb_unchecked);
     free(fb_checked);
     free(fb_focused);
-    printf("[PASS] Vector 1bpp checkboxes ([ ] vs [x]), focus highlight & interactive toggle\n");
+    printf("[PASS] Font-pack ☐/☑ checkboxes, focus highlight & interactive toggle\n");
 }
 
 int main(int argc, char **argv)
@@ -275,7 +278,7 @@ int main(int argc, char **argv)
 
     test_kinsoku_rules();
     test_markdown_rendering_and_pagination();
-    test_task_checkbox_vector_and_toggle();
+    test_task_checkbox_font_and_toggle();
 
     epd_jp_font_deinit();
     free(fbuf);

@@ -127,6 +127,11 @@ bool reader_doc_toggle_task_in_markdown(char *utf8_buf,
                                         bool *out_now_checked);
 
 /**
+ * @brief Update the laid-out task line's checked flag and its ☐/☑ marker glyph in-place.
+ */
+void reader_doc_set_task_checked(reader_doc_t *rd, int line_idx, bool checked);
+
+/**
  * @brief Render the specified page and reader status bar into a 1bpp framebuffer,
  *        optionally highlighting focused_line_idx (e.g. active checkbox row, or -1).
  */

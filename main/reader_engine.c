@@ -39,19 +39,6 @@ static void *rd_realloc(void *ptr, size_t sz) { return realloc(ptr, sz); }
 #define LINE_FLAG_CODE_LAST     READER_LINE_FLAG_CODE_LAST
 #define LINE_FLAG_HEADING_RULE  READER_LINE_FLAG_HEADING_RULE
 
-static int checkbox_box_size(int body_font_idx)
-{
-    static const int k_cb_sz[3] = { 14, 16, 18 };
-    if (body_font_idx < 0) body_font_idx = 0;
-    if (body_font_idx > 2) body_font_idx = 2;
-    return k_cb_sz[body_font_idx];
-}
-
-static int checkbox_slot_width(int body_font_idx)
-{
-    return checkbox_box_size(body_font_idx) + 8;
-}
-
 enum {
     FONT_ROLE_BODY_REG = 0,
     FONT_ROLE_BODY_BOLD,
@@ -395,7 +382,7 @@ static reader_line_t *emit_atoms_as_line(builder_t *b, const glyph_atom_t *atoms
 
 static void flush_paragraph(builder_t *b, bool add_trailing_space)
 {
-    if (b->para_span_count == 0 && b->pending_li_marker[0] == '\0' && !b->pending_is_task) return;
+    if (b->para_span_count == 0 && b->pending_li_marker[0] == '\0') return;
 
     bool is_task = b->pending_is_task;
     bool task_checked = b->pending_task_checked;
@@ -406,11 +393,6 @@ static void flush_paragraph(builder_t *b, bool add_trailing_space)
     int list_indent = (b->list_depth > 0) ? (b->list_depth * READER_LIST_INDENT) : 0;
     int first_left = base_left + ((b->list_depth > 0) ? ((b->list_depth - 1) * READER_LIST_INDENT) : 0);
     int cont_left = base_left + list_indent;
-    if (is_task) {
-        int cb_slot = checkbox_slot_width(b->body_font_idx);
-        first_left += cb_slot;
-        if (cont_left < first_left) cont_left = first_left;
-    }
 
     /* Tokenize styled spans into glyph atoms */
     size_t est_atoms = b->para_text.len + 32;
@@ -423,8 +405,8 @@ static void flush_paragraph(builder_t *b, bool add_trailing_space)
     }
     size_t atom_count = 0;
 
-    /* Prepend non-task list marker (e.g., "• ", "1. ") if pending */
-    if (!is_task && b->pending_li_marker[0] != '\0') {
+    /* Prepend list marker (e.g., "• ", "1. ", "☐ ", "☑ ") if pending */
+    if (b->pending_li_marker[0] != '\0') {
         size_t mlen = strlen(b->pending_li_marker);
         uint32_t m_off = (uint32_t)b->para_text.len;
         sb_append(&b->para_text, b->pending_li_marker, mlen);
@@ -444,8 +426,6 @@ static void flush_paragraph(builder_t *b, bool add_trailing_space)
             a->line_h = mf ? mf->line_height : 20;
         }
         b->pending_li_marker[0] = '\0';
-    } else {
-        b->pending_li_marker[0] = '\0';
     }
 
     for (size_t s = 0; s < b->para_span_count; s++) {
@@ -464,15 +444,6 @@ static void flush_paragraph(builder_t *b, bool add_trailing_space)
             a->font_role = sp->font_role;
             a->adv = (cp == '\n') ? 0 : (uint8_t)epd_gfx_char_advance(f, cp);
             a->line_h = f ? f->line_height : 20;
-        }
-    }
-
-    if (atom_count == 0 && is_task) {
-        reader_line_t *ln = emit_atoms_as_line(b, atoms, 0, 0, first_left, true);
-        if (ln) {
-            ln->flags |= READER_LINE_FLAG_TASK_ITEM;
-            if (task_checked) ln->flags |= READER_LINE_FLAG_TASK_CHECKED;
-            ln->task_mark_offset = task_offset;
         }
     }
 
@@ -674,10 +645,11 @@ static int md_enter_block(MD_BLOCKTYPE type, void *detail, void *userdata)
             const MD_BLOCK_LI_DETAIL *d = (const MD_BLOCK_LI_DETAIL *)detail;
             flush_paragraph(b, false);
             if (d && d->is_task) {
+                bool checked = (d->task_mark == 'x' || d->task_mark == 'X');
                 b->pending_is_task = true;
-                b->pending_task_checked = (d->task_mark == 'x' || d->task_mark == 'X');
+                b->pending_task_checked = checked;
                 b->pending_task_offset = (uint32_t)d->task_mark_offset;
-                b->pending_li_marker[0] = '\0';
+                snprintf(b->pending_li_marker, sizeof(b->pending_li_marker), "%s ", checked ? "☑" : "☐");
             } else if (b->list_depth > 0 && b->lists[b->list_depth - 1].ordered) {
                 b->pending_is_task = false;
                 snprintf(b->pending_li_marker, sizeof(b->pending_li_marker), "%d. ",
@@ -1113,25 +1085,24 @@ bool reader_doc_toggle_task_in_markdown(char *utf8_buf,
     return false;
 }
 
-static void draw_task_checkbox(uint8_t *fb, int x, int y, int sz, bool checked, uint8_t fg)
+void reader_doc_set_task_checked(reader_doc_t *rd, int line_idx, bool checked)
 {
-    if (sz < 10) sz = 10;
-    /* Crisp 2px rounded border so empty [ ] and checked [x] are unmistakable on 1bpp e-paper */
-    epd_gfx_rounded_rect(fb, x, y, sz, sz, 2, fg);
-    epd_gfx_rect(fb, x + 1, y + 1, sz - 2, sz - 2, fg);
+    if (!rd || line_idx < 0 || (size_t)line_idx >= rd->line_count) return;
+    reader_line_t *ln = &rd->lines[line_idx];
+    if (!(ln->flags & READER_LINE_FLAG_TASK_ITEM)) return;
 
-    if (checked) {
-        /* Bold 2px checkmark inside the inner clear region */
-        int x0 = x + 3;
-        int y0 = y + sz / 2;
-        int x1 = x + (sz * 42) / 100;
-        int y1 = y + sz - 4;
-        int x2 = x + sz - 4;
-        int y2 = y + 4;
-        epd_gfx_line(fb, x0, y0, x1, y1, fg);
-        epd_gfx_line(fb, x0, y0 - 1, x1, y1 - 1, fg);
-        epd_gfx_line(fb, x1, y1, x2, y2, fg);
-        epd_gfx_line(fb, x1, y1 - 1, x2, y2 - 1, fg);
+    if (checked) ln->flags |= READER_LINE_FLAG_TASK_CHECKED;
+    else ln->flags &= (uint8_t)(~READER_LINE_FLAG_TASK_CHECKED);
+
+    /* In-place 1-byte UTF-8 swap: U+2610 (E2 98 90) <-> U+2611 (E2 98 91) (same advance & length) */
+    if (ln->run_count > 0 && rd->runs && rd->text_pool) {
+        const reader_run_t *r = &rd->runs[ln->first_run];
+        if (r->text_len >= 3 && (size_t)r->text_off + 3 <= rd->text_len) {
+            unsigned char *p = (unsigned char *)(rd->text_pool + r->text_off);
+            if (p[0] == 0xE2 && p[1] == 0x98 && (p[2] == 0x90 || p[2] == 0x91)) {
+                p[2] = checked ? 0x91 : 0x90;
+            }
+        }
     }
 }
 
@@ -1281,13 +1252,12 @@ void reader_doc_render_page_ex(const reader_doc_t *rd,
             /* Normal / Heading / List / Task / Table text line */
             bool is_task = (ln->flags & READER_LINE_FLAG_TASK_ITEM) != 0;
             bool is_focused = (focused_line_idx >= 0 && li == (uint32_t)focused_line_idx);
-            int text_h = ln->height - READER_LINE_GAP;
-            if (text_h < 16) text_h = ln->height;
             uint8_t fg = EPD_GFX_BLACK;
 
             if (is_focused) {
-                int slot_w = is_task ? checkbox_slot_width(rd->body_font_idx) : 0;
-                int pill_x = ln->left_x - slot_w - 6;
+                int text_h = ln->height - READER_LINE_GAP;
+                if (text_h < 16) text_h = ln->height;
+                int pill_x = ln->left_x - 6;
                 if (pill_x < 4) pill_x = 4;
                 int pill_w = w - pill_x - (READER_MARGIN_X - 6);
                 if (pill_w > 0) {
@@ -1295,15 +1265,6 @@ void reader_doc_render_page_ex(const reader_doc_t *rd,
                     fg = EPD_GFX_WHITE;
                 }
                 if (is_task) task_focused = true;
-            }
-
-            if (is_task) {
-                int sz = checkbox_box_size(rd->body_font_idx);
-                int cb_x = ln->left_x - checkbox_slot_width(rd->body_font_idx);
-                int cb_y = pen_y + (text_h - sz) / 2;
-                if (cb_y < pen_y) cb_y = pen_y;
-                draw_task_checkbox(fb, cb_x, cb_y, sz,
-                                   (ln->flags & READER_LINE_FLAG_TASK_CHECKED) != 0, fg);
             }
 
             for (uint16_t ri = 0; ri < ln->run_count; ri++) {

@@ -460,8 +460,7 @@ static bool toggle_focused_reader_checkbox(void)
         size_t prev_cur = doc_buf_cursor(&s_editor.doc);
         if (doc_buf_load(&s_editor.doc, all, len)) {
             if (prev_cur <= len) doc_buf_move_to(&s_editor.doc, prev_cur);
-            if (now_checked) ln->flags |= READER_LINE_FLAG_TASK_CHECKED;
-            else ln->flags &= (uint8_t)(~READER_LINE_FLAG_TASK_CHECKED);
+            reader_doc_set_task_checked(&s_reader, line_idx, now_checked);
             if (!save_current_document(false)) {
                 show_banner("保存エラー", "SDカードへ書き込めませんでした", 2500000LL);
             }

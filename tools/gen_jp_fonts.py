@@ -59,12 +59,40 @@ FONT_BOLD_CANDIDATES = [
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
 ]
 
+FONT_FALLBACK_REG_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+]
+
+FONT_FALLBACK_BOLD_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+    "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+]
+
 
 def pick_font(candidates):
     for p in candidates:
         if os.path.exists(p):
             return p
     raise FileNotFoundError(f"None of font candidates found: {candidates}")
+
+
+def collect_existing_fonts(candidates, override_path=None):
+    paths = []
+    if override_path:
+        if not os.path.exists(override_path):
+            raise FileNotFoundError(f"Fallback font not found: {override_path}")
+        paths.append(override_path)
+    for p in candidates:
+        if os.path.exists(p) and p not in paths:
+            paths.append(p)
+    return paths
 
 
 def find_ttc_index(font_path: str, prefer_mono: bool = False) -> int:
@@ -143,16 +171,104 @@ def collect_codepoints():
     return sorted(cps)
 
 
-def rasterize_font(ttf_path: str, size_px: int, codepoints, face_index: int = 0):
+def _render_signature(font, ch: str, size_px: int):
+    """Return cropped 1bpp (width, height, bytes) signature for .notdef detection."""
+    pad = max(6, size_px // 2)
+    img = Image.new("1", (size_px * 3, size_px * 3), 1)
+    draw = ImageDraw.Draw(img)
+    draw.fontmode = "1"
+    draw.text((pad, pad), ch, font=font, fill=0)
+    inv = img.point(lambda p: 255 if p == 0 else 0, mode="L")
+    bb = inv.getbbox()
+    if bb is None:
+        return None
+    crop = img.crop(bb)
+    return (crop.width, crop.height, crop.tobytes())
+
+
+def _synthesize_symbol(cp: int, size_px: int, asc: int, pad: int, cw: int, ch_h: int):
+    """
+    Built-in crisp 1bpp fallback synthesis when no system fallback font covers
+    essential UI/Markdown symbols (☐, ☑, ✔, ≒).
+    Returns (Image, advance) or (None, 0).
+    """
+    if cp not in (0x2610, 0x2611, 0x2714, 0x2252):
+        return None, 0
+
+    img = Image.new("1", (cw, ch_h), 1)
+    draw = ImageDraw.Draw(img)
+    adv = max(1, min(255, int(round(size_px * 0.90))))
+    box = max(10, int(round(size_px * 0.72)))
+    stroke = 2 if size_px >= 20 else 1
+    x0 = pad + max(1, (adv - box) // 2)
+    y0 = pad + max(1, asc - box - max(0, size_px // 12))
+    x1 = x0 + box - 1
+    y1 = y0 + box - 1
+
+    if cp in (0x2610, 0x2611):
+        draw.rectangle([x0, y0, x1, y1], outline=0, width=stroke)
+        if cp == 0x2611:
+            cx0 = x0 + stroke + 1
+            cy0 = y0 + box // 2
+            cx1 = x0 + int(box * 0.42)
+            cy1 = y1 - stroke - 1
+            cx2 = x1 - stroke - 1
+            cy2 = y0 + stroke + 1
+            draw.line([(cx0, cy0), (cx1, cy1), (cx2, cy2)], fill=0, width=max(1, stroke))
+        return img, adv
+
+    if cp == 0x2714:
+        w = max(2, stroke + 1)
+        draw.line(
+            [
+                (x0 + 1, y0 + int(box * 0.55)),
+                (x0 + int(box * 0.38), y1 - 1),
+                (x1, y0 + 1),
+            ],
+            fill=0,
+            width=w,
+        )
+        return img, adv
+
+    if cp == 0x2252:
+        bar_y1 = y0 + int(box * 0.36)
+        bar_y2 = y0 + int(box * 0.68)
+        draw.rectangle([x0, bar_y1, x1, bar_y1 + stroke - 1], fill=0)
+        draw.rectangle([x0, bar_y2, x1, bar_y2 + stroke - 1], fill=0)
+        dot = max(2, stroke)
+        draw.rectangle([x0 + 1, y0, x0 + dot, y0 + dot - 1], fill=0)
+        draw.rectangle([x1 - dot, y1 - dot + 1, x1 - 1, y1], fill=0)
+        return img, adv
+
+    return None, 0
+
+
+def rasterize_font(ttf_path: str, size_px: int, codepoints, face_index: int = 0,
+                   fallback_paths=None):
     font = ImageFont.truetype(ttf_path, size_px, index=face_index)
     asc, desc = font.getmetrics()
     line_height = min(255, max(1, asc + desc))
     asc = min(255, max(0, asc))
     desc = min(255, max(0, desc))
 
+    primary_notdef = _render_signature(font, "\uFFFF", size_px)
+
+    fallbacks = []
+    for fb_path in (fallback_paths or []):
+        try:
+            fb_font = ImageFont.truetype(fb_path, size_px)
+            fb_asc, _fb_desc = fb_font.getmetrics()
+            fb_notdef = _render_signature(fb_font, "\uFFFF", size_px)
+            fallbacks.append((os.path.basename(fb_path), fb_font, fb_asc, fb_notdef))
+        except Exception:
+            pass
+
     pad = max(8, size_px // 2)
     glyphs = []
     packed_bytes = bytearray()
+    fb_count = 0
+    synth_count = 0
+    missing_count = 0
 
     for cp in codepoints:
         ch = chr(cp)
@@ -167,6 +283,46 @@ def rasterize_font(ttf_path: str, size_px: int, codepoints, face_index: int = 0)
 
         inv = img.point(lambda p: 255 if p == 0 else 0, mode="L")
         bbox = inv.getbbox()
+
+        # Detect .notdef on non-whitespace glyphs and resolve via fallback font or synthesis
+        is_missing = False
+        if cp not in (0x20, 0x3000) and bbox is not None and primary_notdef is not None:
+            crop_check = img.crop(bbox)
+            if (crop_check.width, crop_check.height, crop_check.tobytes()) == primary_notdef:
+                is_missing = True
+
+        if is_missing:
+            resolved = False
+            for _fb_name, fb_font, fb_asc, fb_notdef in fallbacks:
+                fb_sig = _render_signature(fb_font, ch, size_px)
+                if fb_sig is None or fb_sig == fb_notdef:
+                    continue
+                fb_adv = max(1, min(255, int(round(fb_font.getlength(ch)))))
+                cw = max(size_px * 3, fb_adv + pad * 2)
+                img = Image.new("1", (cw, ch_h), 1)
+                draw = ImageDraw.Draw(img)
+                draw.fontmode = "1"
+                # Align fallback font baseline to primary font baseline
+                draw.text((pad, pad + (asc - fb_asc)), ch, font=fb_font, fill=0)
+                inv = img.point(lambda p: 255 if p == 0 else 0, mode="L")
+                bbox = inv.getbbox()
+                advance = fb_adv
+                fb_count += 1
+                resolved = True
+                break
+
+            if not resolved:
+                s_img, s_adv = _synthesize_symbol(cp, size_px, asc, pad, cw, ch_h)
+                if s_img is not None:
+                    img = s_img
+                    inv = img.point(lambda p: 255 if p == 0 else 0, mode="L")
+                    bbox = inv.getbbox()
+                    advance = s_adv
+                    synth_count += 1
+                    resolved = True
+
+            if not resolved:
+                missing_count += 1
 
         if bbox is None:
             glyphs.append((cp, 0, 0, 0, 0, 0, advance))
@@ -203,6 +359,9 @@ def rasterize_font(ttf_path: str, size_px: int, codepoints, face_index: int = 0)
         "descent": desc,
         "glyphs": glyphs,
         "bitmap": bytes(packed_bytes),
+        "fallback_count": fb_count,
+        "synth_count": synth_count,
+        "missing_count": missing_count,
     }
 
 
@@ -215,11 +374,16 @@ def build_pack(specs, out_path: str):
     print(f"Collected {len(codepoints)} codepoints.")
 
     rendered = []
-    for name, ttf_path, size_px, face_index in specs:
+    for name, ttf_path, size_px, face_index, fb_paths in specs:
         print(f"Rasterizing {name} ({os.path.basename(ttf_path)}[{face_index}], {size_px}px)...")
-        data = rasterize_font(ttf_path, size_px, codepoints, face_index=face_index)
+        data = rasterize_font(ttf_path, size_px, codepoints, face_index=face_index,
+                              fallback_paths=fb_paths)
         rendered.append((name, data))
-        print(f"  -> {len(data['glyphs'])} glyphs, {len(data['bitmap']) / 1024:.1f} KB bitmap")
+        print(
+            f"  -> {len(data['glyphs'])} glyphs, {len(data['bitmap']) / 1024:.1f} KB bitmap "
+            f"(fallback={data['fallback_count']}, synth={data['synth_count']}, "
+            f"notdef={data['missing_count']})"
+        )
 
     header_size = 8
     entry_size = 16 + 4 + 16  # 36 bytes
@@ -282,24 +446,29 @@ def main():
     parser.add_argument("--font-reg", default=None, help="Override Regular CJK font path")
     parser.add_argument("--font-bold", default=None, help="Override Bold CJK font path")
     parser.add_argument("--font-mono", default=None, help="Override Mono CJK font path")
+    parser.add_argument("--font-fallback", default=None,
+                        help="Optional fallback TTF/OTF for symbols missing in primary CJK font")
     args = parser.parse_args()
 
     reg_ttf = args.font_reg if args.font_reg else pick_font(FONT_REG_CANDIDATES)
     bold_ttf = args.font_bold if args.font_bold else pick_font(FONT_BOLD_CANDIDATES)
     mono_ttf = args.font_mono if args.font_mono else reg_ttf
 
+    fb_reg = collect_existing_fonts(FONT_FALLBACK_REG_CANDIDATES, args.font_fallback)
+    fb_bold = collect_existing_fonts(FONT_FALLBACK_BOLD_CANDIDATES, args.font_fallback)
+
     reg_idx = find_ttc_index(reg_ttf, prefer_mono=False)
     bold_idx = find_ttc_index(bold_ttf, prefer_mono=False)
     mono_idx = find_ttc_index(mono_ttf, prefer_mono=True)
 
     specs = [
-        ("jp_16_reg",  reg_ttf,  16, reg_idx),
-        ("jp_20_reg",  reg_ttf,  20, reg_idx),
-        ("jp_24_reg",  reg_ttf,  24, reg_idx),
-        ("jp_20_bold", bold_ttf, 20, bold_idx),
-        ("jp_24_bold", bold_ttf, 24, bold_idx),
-        ("jp_32_bold", bold_ttf, 32, bold_idx),
-        ("jp_16_mono", mono_ttf, 16, mono_idx),
+        ("jp_16_reg",  reg_ttf,  16, reg_idx,  fb_reg),
+        ("jp_20_reg",  reg_ttf,  20, reg_idx,  fb_reg),
+        ("jp_24_reg",  reg_ttf,  24, reg_idx,  fb_reg),
+        ("jp_20_bold", bold_ttf, 20, bold_idx, fb_bold),
+        ("jp_24_bold", bold_ttf, 24, bold_idx, fb_bold),
+        ("jp_32_bold", bold_ttf, 32, bold_idx, fb_bold),
+        ("jp_16_mono", mono_ttf, 16, mono_idx, fb_reg),
     ]
     build_pack(specs, args.out)
 
