@@ -22,15 +22,18 @@ typedef int esp_err_t;
 extern "C" {
 #endif
 
-#define SD_MOUNT_POINT      "/sdcard"
-#define SD_NOTES_DIR        SD_MOUNT_POINT "/notes"
-#define SD_SYNC_DIR         SD_MOUNT_POINT "/.sync"
-#define SD_HISTORY_DIR      SD_MOUNT_POINT "/.history"
-#define SD_META_DIR         SD_MOUNT_POINT "/.meta"
+#define SD_MOUNT_POINT          "/sdcard"
+#define SD_NOTES_DIR            SD_MOUNT_POINT "/notes"
+#define SD_SYNC_DIR             SD_MOUNT_POINT "/.sync"
+#define SD_HISTORY_DIR          SD_MOUNT_POINT "/.history"
+#define SD_META_DIR             SD_MOUNT_POINT "/.meta"
+#define SD_TRASH_DIR            SD_MOUNT_POINT "/.trash"
+#define SD_TRASH_AUTO_PURGE_PCT 90
 
-#define SD_FILENAME_MAX     128
-#define SD_REL_PATH_MAX     192
-#define SD_MAX_DIR_DEPTH    4   /* Matches GDRIVE_MAX_DEPTH */
+#define SD_FILENAME_MAX         128
+#define SD_REL_PATH_MAX         192
+#define SD_MAX_DIR_DEPTH        4   /* Matches GDRIVE_MAX_DEPTH */
+#define SD_SEARCH_MAX_RESULTS   32
 
 typedef struct {
     char name[SD_FILENAME_MAX];
@@ -39,6 +42,13 @@ typedef struct {
     bool is_dir;
     bool is_markdown;
 } sd_file_entry_t;
+
+typedef struct {
+    char rel_path[SD_REL_PATH_MAX];
+    char snippet[96];
+    size_t byte_offset;
+    bool name_match;
+} sd_search_hit_t;
 
 /* --------------------------------------------------------------------------
  * Pure / host-testable path & sorting helpers
@@ -79,6 +89,8 @@ void sd_storage_sort_entries_mtime_desc(sd_file_entry_t *entries, size_t count);
 esp_err_t sd_storage_init(void);
 void sd_storage_deinit(void);
 bool sd_storage_is_mounted(void);
+esp_err_t sd_storage_get_usage(uint64_t *out_total_bytes, uint64_t *out_used_bytes);
+esp_err_t sd_storage_auto_purge_trash_if_needed(size_t *out_deleted);
 #endif
 
 esp_err_t sd_storage_ensure_dir(const char *path);
@@ -102,6 +114,43 @@ esp_err_t sd_storage_remove_empty_dir(const char *dir_path);
  * @brief Rename or move a file/directory without overwriting an existing destination.
  */
 esp_err_t sd_storage_rename_entry(const char *old_path, const char *new_path);
+
+/**
+ * @brief Move a document into trash_dir (picking a unique name if one already exists).
+ */
+esp_err_t sd_storage_move_to_trash(const char *src_full_path,
+                                   const char *trash_dir,
+                                   char *out_trash_name,
+                                   size_t out_cap);
+
+/**
+ * @brief Restore a trashed document from trash_dir into dest_dir (picking a unique name if needed).
+ */
+esp_err_t sd_storage_restore_from_trash(const char *trash_dir,
+                                        const char *trash_name,
+                                        const char *dest_dir,
+                                        char *out_restored_name,
+                                        size_t out_cap);
+
+/**
+ * @brief If SD usage exceeds max_usage_pct (e.g. 90%), delete oldest-mtime files from
+ *        trash_dir until usage drops to or below max_usage_pct.
+ */
+esp_err_t sd_storage_purge_trash_until_under(const char *trash_dir,
+                                             uint64_t total_bytes,
+                                             uint64_t used_bytes,
+                                             int max_usage_pct,
+                                             size_t *out_deleted);
+
+/**
+ * @brief Recursively search filenames and contents under root_dir (up to SD_MAX_DIR_DEPTH)
+ *        for UTF-8 query (ASCII case-insensitive).
+ */
+esp_err_t sd_storage_global_search(const char *root_dir,
+                                   const char *query,
+                                   sd_search_hit_t *out_hits,
+                                   size_t max_hits,
+                                   size_t *out_count);
 
 /**
  * @brief List all directories under root_dir up to SD_MAX_DIR_DEPTH (entry 0 is "" for root).

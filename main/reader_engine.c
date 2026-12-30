@@ -1050,18 +1050,18 @@ static void render_reader_status_bar(const reader_doc_t *rd,
 
     static const int k_font_px[3] = { 16, 20, 24 };
     int fpx = (rd->body_font_idx >= 0 && rd->body_font_idx < 3) ? k_font_px[rd->body_font_idx] : 20;
-    char linfo[64];
+    char linfo[72];
     if (kbd_connected) {
         if (w >= 640) {
-            snprintf(linfo, sizeof(linfo), "%dpx  e:編集 m:MD/TXT ^G:同期 Esc:一覧", fpx);
+            snprintf(linfo, sizeof(linfo), "%dpx  /:検索 e:編集 m:MD/TXT ^G:同期", fpx);
         } else {
-            snprintf(linfo, sizeof(linfo), "%dpx  e:編集 m:切替", fpx);
+            snprintf(linfo, sizeof(linfo), "%dpx  /:検索 e:編集", fpx);
         }
     } else {
         if (w >= 640) {
-            snprintf(linfo, sizeof(linfo), "%dpx  押:一覧  BOOT長:メニュー", fpx);
+            snprintf(linfo, sizeof(linfo), "%dpx  押:一覧  BOOT短:メニュー", fpx);
         } else {
-            snprintf(linfo, sizeof(linfo), "%dpx  BOOT長:メニュー", fpx);
+            snprintf(linfo, sizeof(linfo), "%dpx  BOOT短:メニュー", fpx);
         }
     }
     int left_x = 8 + pw + 8;

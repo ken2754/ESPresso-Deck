@@ -27,6 +27,9 @@ typedef enum {
     EDITOR_ACTION_FULL_REFRESH,
     EDITOR_ACTION_BLE_SCAN,
     EDITOR_ACTION_BLE_CLEAR_BONDS,
+    EDITOR_ACTION_SEARCH,
+    EDITOR_ACTION_SEARCH_NEXT,
+    EDITOR_ACTION_SEARCH_PREV,
 } editor_action_t;
 
 typedef struct {
@@ -39,6 +42,13 @@ typedef struct {
     int scroll_visual_line; /* First visible wrapped line */
     char toast[96];
     int64_t toast_until_us;
+
+    /* Text range selection, visual-line column memory, and PSRAM clipboard */
+    bool has_selection;
+    size_t sel_anchor;
+    int preferred_x;        /* Pixel X preserved across visual-line Up/Down (-1=unset) */
+    char *clipboard;
+    size_t clipboard_len;
 } editor_state_t;
 
 bool editor_init(editor_state_t *ed);
@@ -47,6 +57,13 @@ void editor_deinit(editor_state_t *ed);
 void editor_set_font_size(editor_state_t *ed, int size_idx);
 void editor_set_file(editor_state_t *ed, const char *filename, const char *full_path);
 void editor_set_toast(editor_state_t *ed, const char *msg, int64_t now_us, int64_t duration_us);
+
+/* Selection & visual-line navigation helpers */
+bool editor_has_selection(const editor_state_t *ed);
+bool editor_get_selection_range(const editor_state_t *ed, size_t *out_start, size_t *out_end);
+void editor_set_selection(editor_state_t *ed, size_t start, size_t end);
+void editor_clear_selection(editor_state_t *ed);
+bool editor_move_visual_lines(editor_state_t *ed, int delta_lines, bool extend_sel);
 
 /**
  * @brief Process one logical keyboard event in the editor.
@@ -58,7 +75,7 @@ editor_action_t editor_handle_key(editor_state_t *ed,
                                   bool *out_needs_redraw);
 
 /**
- * @brief Render the editor text viewport + preedit underline + cursor + status bar
+ * @brief Render the editor text viewport + selection + preedit underline + cursor + status bar
  *        into the provided 1bpp framebuffer (48,000 bytes).
  */
 void editor_render(editor_state_t *ed,

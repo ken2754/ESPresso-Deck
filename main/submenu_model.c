@@ -16,6 +16,21 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
     size_t n = 0;
 
     if (ctx->view == SUBMENU_VIEW_FILE_LIST) {
+        if (ctx->in_trash) {
+            if (ctx->has_selection && !ctx->sel_is_dir) {
+                push_item(out_items, max_items, &n, SUB_ACT_OPEN_READER, "リーダーで開く");
+                if (ctx->sd_mounted) {
+                    push_item(out_items, max_items, &n, SUB_ACT_RESTORE_TRASH_FILE, "ノート一覧へ復元");
+                }
+            }
+            push_item(out_items, max_items, &n, SUB_ACT_CLOSE_TRASH, "ゴミ箱を閉じる");
+            push_item(out_items, max_items, &n, SUB_ACT_TOGGLE_ROTATION, "画面回転 (横 ↔ 縦)");
+            push_item(out_items, max_items, &n, SUB_ACT_FULL_REFRESH, "画面フルリフレッシュ");
+            push_item(out_items, max_items, &n, SUB_ACT_BLE_SCAN, "BLE キーボード再スキャン");
+            push_item(out_items, max_items, &n, SUB_ACT_SLEEP, "スリープ");
+            return n;
+        }
+
         if (ctx->has_selection) {
             if (ctx->sel_is_dir) {
                 push_item(out_items, max_items, &n, SUB_ACT_ENTER_DIR, "フォルダを開く");
@@ -33,6 +48,7 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
                 }
                 if (ctx->sd_mounted) {
                     push_item(out_items, max_items, &n, SUB_ACT_MOVE_FILE, "フォルダ移動");
+                    push_item(out_items, max_items, &n, SUB_ACT_DELETE_FILE, "ゴミ箱へ移動");
                 }
             }
         }
@@ -46,8 +62,11 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
         if (ctx->ble_connected) {
             push_item(out_items, max_items, &n, SUB_ACT_NEW_NOTE, "新規ノート作成");
         }
-
+        if (ctx->ble_connected && ctx->sd_mounted) {
+            push_item(out_items, max_items, &n, SUB_ACT_SEARCH_GLOBAL, "全ノート検索");
+        }
         if (ctx->sd_mounted) {
+            push_item(out_items, max_items, &n, SUB_ACT_OPEN_TRASH, "ゴミ箱を開く");
             push_item(out_items, max_items, &n, SUB_ACT_DRIVE_SYNC, "Google Drive 双方向同期");
         }
         push_item(out_items, max_items, &n, SUB_ACT_TOGGLE_ROTATION, "画面回転 (横 ↔ 縦)");
@@ -59,13 +78,17 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
     }
 
     if (ctx->view == SUBMENU_VIEW_READER) {
-        push_item(out_items, max_items, &n, SUB_ACT_GOTO_FILE_LIST, "ノート一覧へ戻る");
-        if (ctx->ble_connected) {
+        push_item(out_items, max_items, &n, SUB_ACT_GOTO_FILE_LIST,
+                  ctx->in_trash ? "ゴミ箱へ戻る" : "ノート一覧へ戻る");
+        if (ctx->ble_connected && !ctx->in_trash) {
             push_item(out_items, max_items, &n, SUB_ACT_GOTO_EDITOR, "編集モードへ切替");
+        }
+        if (ctx->ble_connected) {
+            push_item(out_items, max_items, &n, SUB_ACT_SEARCH_DOC, "ドキュメント内検索");
         }
         push_item(out_items, max_items, &n, SUB_ACT_READER_TOGGLE_MD, "表示切替 (MD ↔ TXT)");
         push_item(out_items, max_items, &n, SUB_ACT_CYCLE_FONT, "文字サイズ切替 (16/20/24px)");
-        if (ctx->sd_mounted) {
+        if (ctx->sd_mounted && !ctx->in_trash) {
             push_item(out_items, max_items, &n, SUB_ACT_DRIVE_SYNC, "Google Drive 双方向同期");
         }
         push_item(out_items, max_items, &n, SUB_ACT_TOGGLE_ROTATION, "画面回転 (横 ↔ 縦)");
@@ -79,6 +102,7 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
     /* SUBMENU_VIEW_EDITOR (only reachable when BLE keyboard is connected) */
     if (ctx->ble_connected) {
         push_item(out_items, max_items, &n, SUB_ACT_EDITOR_SAVE, "保存する");
+        push_item(out_items, max_items, &n, SUB_ACT_SEARCH_DOC, "ドキュメント内検索");
         push_item(out_items, max_items, &n, SUB_ACT_GOTO_READER, "リーダー表示へ切替");
         push_item(out_items, max_items, &n, SUB_ACT_GOTO_FILE_LIST, "ノート一覧へ");
         push_item(out_items, max_items, &n, SUB_ACT_GEMINI_PARA, "Gemini 漢字変換 (段落)");

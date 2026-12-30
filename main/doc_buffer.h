@@ -65,6 +65,18 @@ char *doc_buf_extract_all(const doc_buffer_t *doc, size_t *out_len);
 bool doc_buf_insert(doc_buffer_t *doc, const char *utf8, size_t len);
 bool doc_buf_delete_prev_char(doc_buffer_t *doc);
 bool doc_buf_delete_next_char(doc_buffer_t *doc);
+bool doc_buf_delete_range(doc_buffer_t *doc, size_t start, size_t end);
+
+/**
+ * @brief Search UTF-8 text (ASCII case-insensitive) forward or backward from start_pos.
+ * @return true if found, setting *out_pos to matched byte offset.
+ */
+bool doc_buf_find(const doc_buffer_t *doc,
+                  const char *query,
+                  size_t start_pos,
+                  bool forward,
+                  bool wrap,
+                  size_t *out_pos);
 
 /* Undo / Redo */
 bool doc_buf_undo(doc_buffer_t *doc);

@@ -20,8 +20,8 @@ typedef enum {
     INPUT_EVENT_ROTARY_DOWN_LONG,    // DOWN hold (>=800ms)
     INPUT_EVENT_ROTARY_PUSH_TAP,     // PUSH tap (<800ms): confirm / open menu
     INPUT_EVENT_ROTARY_PUSH_LONG,    // PUSH hold (>=800ms): toggle rotation / mode
-    INPUT_EVENT_BOOT_TAP,            // BOOT short press (<700ms): manual full refresh / cancel modal
-    INPUT_EVENT_BOOT_LONG,           // BOOT long press (>=700ms): open / close context submenu
+    INPUT_EVENT_BOOT_TAP,            // BOOT short press (<700ms): open / close context submenu or cancel modal
+    INPUT_EVENT_BOOT_LONG,           // BOOT long press (>=700ms): manual full refresh
     INPUT_EVENT_PWR_TAP,             // PWR short press: Deep Sleep
     INPUT_EVENT_PWR_HOLD_1S,         // PWR 1s hold
     INPUT_EVENT_PWR_HOLD_5S,         // PWR 5s hold: Deep Sleep / hardware cutoff

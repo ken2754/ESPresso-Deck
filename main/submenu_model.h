@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define SUBMENU_MAX_ITEMS 14
+#define SUBMENU_MAX_ITEMS 18
 
 typedef enum {
     SUBMENU_VIEW_EDITOR = 0,
@@ -23,9 +23,15 @@ typedef enum {
     SUB_ACT_PARENT_DIR,
     SUB_ACT_MOVE_FILE,
     SUB_ACT_RENAME_ENTRY,
+    SUB_ACT_DELETE_FILE,
     SUB_ACT_DELETE_EMPTY_DIR,
     SUB_ACT_NEW_DIR,
     SUB_ACT_NEW_NOTE,
+    SUB_ACT_SEARCH_GLOBAL,
+    SUB_ACT_SEARCH_DOC,
+    SUB_ACT_OPEN_TRASH,
+    SUB_ACT_RESTORE_TRASH_FILE,
+    SUB_ACT_CLOSE_TRASH,
     SUB_ACT_GOTO_FILE_LIST,
     SUB_ACT_GOTO_EDITOR,
     SUB_ACT_GOTO_READER,
@@ -52,6 +58,7 @@ typedef struct {
     bool ble_connected;
     bool sd_mounted;
     bool in_subfolder;
+    bool in_trash;
     bool can_create_dir;     /* depth < SD_MAX_DIR_DEPTH */
     bool has_selection;      /* true when cursor highlights a file or folder in file list */
     bool sel_is_dir;
@@ -59,9 +66,9 @@ typedef struct {
 } submenu_ctx_t;
 
 /**
- * @brief Build context-sensitive submenu items for BOOT long press.
+ * @brief Build context-sensitive submenu items for BOOT short press.
  *        When ble_connected == false, all keyboard-dependent editing / text-entry
- *        actions (editor transition, new note, rename, new folder, Gemini) are omitted.
+ *        actions (editor transition, new note, rename, new folder, search, Gemini) are omitted.
  * @return Number of items populated in out_items (<= max_items).
  */
 size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t max_items);

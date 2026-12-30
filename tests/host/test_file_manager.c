@@ -384,7 +384,7 @@ static void test_submenu_ble_filtering(void)
     n = submenu_build(&ctx, items, SUBMENU_MAX_ITEMS);
     assert(!submenu_has_action(items, n, SUB_ACT_NEW_DIR));
 
-    /* 6. Reader + BLE OFF -> NO edit mode switch; BLE ON -> HAS edit mode switch */
+    /* 6. Reader + BLE OFF -> NO edit mode switch or search; BLE ON -> HAS edit mode switch & search */
     submenu_ctx_t rctx = {
         .view = SUBMENU_VIEW_READER,
         .ble_connected = false,
@@ -396,12 +396,324 @@ static void test_submenu_ble_filtering(void)
     assert(submenu_has_action(items, n, SUB_ACT_CYCLE_FONT));
     assert(submenu_has_action(items, n, SUB_ACT_DRIVE_SYNC));
     assert(!submenu_has_action(items, n, SUB_ACT_GOTO_EDITOR));
+    assert(!submenu_has_action(items, n, SUB_ACT_SEARCH_DOC));
 
     rctx.ble_connected = true;
     n = submenu_build(&rctx, items, SUBMENU_MAX_ITEMS);
     assert(submenu_has_action(items, n, SUB_ACT_GOTO_EDITOR));
+    assert(submenu_has_action(items, n, SUB_ACT_SEARCH_DOC));
 
-    printf("[PASS] Context submenu & BLE-disconnected filtering\n");
+    /* 7. File List: Trash & Delete File available even with BLE OFF; Global Search only with BLE ON */
+    ctx.ble_connected = false;
+    ctx.sel_is_dir = false;
+    ctx.in_trash = false;
+    n = submenu_build(&ctx, items, SUBMENU_MAX_ITEMS);
+    assert(submenu_has_action(items, n, SUB_ACT_DELETE_FILE));
+    assert(submenu_has_action(items, n, SUB_ACT_OPEN_TRASH));
+    assert(!submenu_has_action(items, n, SUB_ACT_SEARCH_GLOBAL));
+
+    ctx.ble_connected = true;
+    n = submenu_build(&ctx, items, SUBMENU_MAX_ITEMS);
+    assert(submenu_has_action(items, n, SUB_ACT_SEARCH_GLOBAL));
+
+    /* 8. Inside Trash view: read/restore/close ONLY; NO manual delete, NO edit, NO sync */
+    ctx.in_trash = true;
+    n = submenu_build(&ctx, items, SUBMENU_MAX_ITEMS);
+    assert(submenu_has_action(items, n, SUB_ACT_OPEN_READER));
+    assert(submenu_has_action(items, n, SUB_ACT_RESTORE_TRASH_FILE));
+    assert(submenu_has_action(items, n, SUB_ACT_CLOSE_TRASH));
+    assert(!submenu_has_action(items, n, SUB_ACT_DELETE_FILE));
+    assert(!submenu_has_action(items, n, SUB_ACT_OPEN_EDITOR));
+    assert(!submenu_has_action(items, n, SUB_ACT_RENAME_ENTRY));
+    assert(!submenu_has_action(items, n, SUB_ACT_NEW_NOTE));
+    assert(!submenu_has_action(items, n, SUB_ACT_DRIVE_SYNC));
+
+    printf("[PASS] Context submenu, trash rules & BLE-disconnected filtering\n");
+}
+
+static void write_sized_file_with_mtime(const char *path, size_t size, time_t mtime)
+{
+    char *buf = (char *)malloc(size);
+    assert(buf != NULL);
+    memset(buf, 'A', size);
+    assert(sd_storage_write_file_atomic(path, buf, size) == ESP_OK);
+    free(buf);
+    struct utimbuf ut = { .actime = mtime, .modtime = mtime };
+    assert(utime(path, &ut) == 0);
+}
+
+static void test_trash_and_90pct_auto_purge(void)
+{
+    char root[] = "/tmp/espresso_trash_test_XXXXXX";
+    assert(mkdtemp(root) != NULL);
+
+    char notes[256], trash[256];
+    snprintf(notes, sizeof(notes), "%s/notes", root);
+    snprintf(trash, sizeof(trash), "%s/.trash", root);
+    assert(sd_storage_ensure_dir(notes) == ESP_OK);
+
+    char f1[320], f2[320], f3[320], fdup[320];
+    snprintf(f1, sizeof(f1), "%s/old.md", notes);
+    snprintf(f2, sizeof(f2), "%s/mid.md", notes);
+    snprintf(f3, sizeof(f3), "%s/new.md", notes);
+    snprintf(fdup, sizeof(fdup), "%s/old.md", notes);
+
+    write_sized_file_with_mtime(f1, 500, 1700000100);
+    write_sized_file_with_mtime(f2, 600, 1700000200);
+    write_sized_file_with_mtime(f3, 400, 1700000300);
+
+    char tname[SD_FILENAME_MAX];
+    assert(sd_storage_move_to_trash(f1, trash, tname, sizeof(tname)) == ESP_OK);
+    assert(strcmp(tname, "old.md") == 0);
+    assert(sd_storage_move_to_trash(f2, trash, tname, sizeof(tname)) == ESP_OK);
+    assert(strcmp(tname, "mid.md") == 0);
+    assert(sd_storage_move_to_trash(f3, trash, tname, sizeof(tname)) == ESP_OK);
+    assert(strcmp(tname, "new.md") == 0);
+
+    /* Collision handling: moving another old.md into trash gets old_1.md */
+    write_sized_file_with_mtime(fdup, 100, 1700000400);
+    assert(sd_storage_move_to_trash(fdup, trash, tname, sizeof(tname)) == ESP_OK);
+    assert(strcmp(tname, "old_1.md") == 0);
+
+    /* At exactly 90% usage -> NO deletion */
+    size_t deleted = 99;
+    assert(sd_storage_purge_trash_until_under(trash, 10000, 9000, 90, &deleted) == ESP_OK);
+    assert(deleted == 0);
+
+    /* Above 90% (9800/10000 = 98%): must delete old.md (500 -> 9300) and mid.md (600 -> 8700 <= 9000)
+     * and STOP, preserving new.md (400) and old_1.md (100)! */
+    assert(sd_storage_purge_trash_until_under(trash, 10000, 9800, 90, &deleted) == ESP_OK);
+    assert(deleted == 2);
+
+    sd_file_entry_t rem[8];
+    size_t rem_cnt = 0;
+    assert(sd_storage_list_notes(trash, rem, 8, &rem_cnt) == ESP_OK);
+    assert(rem_cnt == 2);
+
+    /* Restore new.md back into notes */
+    char rname[SD_FILENAME_MAX];
+    assert(sd_storage_restore_from_trash(trash, "new.md", notes, rname, sizeof(rname)) == ESP_OK);
+    assert(strcmp(rname, "new.md") == 0);
+
+    sd_file_entry_t notes_list[8];
+    size_t notes_cnt = 0;
+    assert(sd_storage_list_notes(notes, notes_list, 8, &notes_cnt) == ESP_OK);
+    assert(notes_cnt == 1);
+    assert(strcmp(notes_list[0].name, "new.md") == 0);
+
+    /* Cleanup */
+    char rm_p[384];
+    snprintf(rm_p, sizeof(rm_p), "%s/new.md", notes); unlink(rm_p);
+    snprintf(rm_p, sizeof(rm_p), "%s/old_1.md", trash); unlink(rm_p);
+    rmdir(notes);
+    rmdir(trash);
+    rmdir(root);
+
+    printf("[PASS] Trash move/restore, collision naming & >90%% oldest-first auto-purge\n");
+}
+
+static void test_global_search_and_doc_find(void)
+{
+    char root[] = "/tmp/espresso_search_test_XXXXXX";
+    assert(mkdtemp(root) != NULL);
+
+    char sub[256], hidden_dir[256];
+    snprintf(sub, sizeof(sub), "%s/journal", root);
+    snprintf(hidden_dir, sizeof(hidden_dir), "%s/.trash", root);
+    assert(sd_storage_ensure_dir(sub) == ESP_OK);
+    assert(sd_storage_ensure_dir(hidden_dir) == ESP_OK);
+
+    char p1[320], p2[320], p3[320], p_hidden[320];
+    snprintf(p1, sizeof(p1), "%s/readme_deck.md", root);
+    snprintf(p2, sizeof(p2), "%s/diary.md", sub);
+    snprintf(p3, sizeof(p3), "%s/espresso_memo.txt", sub);
+    snprintf(p_hidden, sizeof(p_hidden), "%s/deleted.md", hidden_dir);
+
+    const char *t1 = "Hello ESPRESSO World!\n日本語テストの本文です。";
+    const char *t2 = "今日は晴れ。\n日本語テストをサブフォルダで検索する。";
+    const char *t3 = "just plain notes";
+    const char *t4 = "日本語テスト (ゴミ箱なので除外されるべき)";
+
+    assert(sd_storage_write_file_atomic(p1, t1, strlen(t1)) == ESP_OK);
+    assert(sd_storage_write_file_atomic(p2, t2, strlen(t2)) == ESP_OK);
+    assert(sd_storage_write_file_atomic(p3, t3, strlen(t3)) == ESP_OK);
+    assert(sd_storage_write_file_atomic(p_hidden, t4, strlen(t4)) == ESP_OK);
+
+    sd_search_hit_t hits[SD_SEARCH_MAX_RESULTS];
+    size_t cnt = 0;
+
+    /* 1. Japanese UTF-8 global search: hits root & subfolder, skips .trash */
+    assert(sd_storage_global_search(root, "日本語テスト", hits, SD_SEARCH_MAX_RESULTS, &cnt) == ESP_OK);
+    assert(cnt == 2);
+    for (size_t i = 0; i < cnt; i++) {
+        assert(strstr(hits[i].rel_path, ".trash") == NULL);
+        assert(hits[i].byte_offset > 0);
+        assert(strstr(hits[i].snippet, "日本語テスト") != NULL);
+    }
+
+    /* 2. Case-insensitive ASCII search matches both content (ESPRESSO) and filename (espresso_memo.txt) */
+    assert(sd_storage_global_search(root, "espresso", hits, SD_SEARCH_MAX_RESULTS, &cnt) == ESP_OK);
+    assert(cnt == 2);
+
+    /* 3. doc_buf_find forward, backward, wrap & UTF-8 */
+    doc_buffer_t doc;
+    assert(doc_buf_init(&doc, 256));
+    const char *sample = "Alpha あいう Beta あいう alpha";
+    assert(doc_buf_load(&doc, sample, strlen(sample)));
+
+    size_t pos = 0;
+    assert(doc_buf_find(&doc, "あいう", 0, true, true, &pos));
+    size_t first_jp = pos;
+    assert(first_jp == 6);
+    assert(doc_buf_find(&doc, "あいう", first_jp + 1, true, true, &pos));
+    size_t second_jp = pos;
+    assert(second_jp > first_jp);
+    /* Wrap around forward back to first_jp */
+    assert(doc_buf_find(&doc, "あいう", second_jp + 1, true, true, &pos));
+    assert(pos == first_jp);
+    /* Backward from first_jp - 1 wraps to second_jp */
+    assert(doc_buf_find(&doc, "あいう", first_jp - 1, false, true, &pos));
+    assert(pos == second_jp);
+    /* ASCII case-insensitive */
+    assert(doc_buf_find(&doc, "ALPHA", 1, true, false, &pos));
+    assert(pos > second_jp);
+
+    doc_buf_free(&doc);
+
+    unlink(p1); unlink(p2); unlink(p3); unlink(p_hidden);
+    rmdir(sub); rmdir(hidden_dir); rmdir(root);
+
+    printf("[PASS] Global search (UTF-8/CI, skipping .trash) & doc_buf_find\n");
+}
+
+static void test_editor_selection_clipboard_and_visual_lines(void)
+{
+    epd_gfx_set_rotation(EPD_ROT_LANDSCAPE_90);
+
+    editor_state_t ed;
+    assert(editor_init(&ed));
+    editor_set_font_size(&ed, 2); /* 24px */
+
+    /* Long single logical paragraph (no '\n') that wraps onto >= 3 visual lines at 800px */
+    const char *long_para =
+        "これは折り返し表示された長い日本語の段落であり、カーソル上下移動が見た目の行単位で動作することを確認するためのテスト文章です。"
+        "二行目から三行目へと見た目の行で自然に移動できなければなりません。";
+    assert(doc_buf_load(&ed.doc, long_para, strlen(long_para)));
+    doc_buf_move_to(&ed.doc, 0);
+
+    /* Move right 5 characters on visual line 0 */
+    bool redraw = false;
+    kbd_event_t ev = {0};
+    for (int i = 0; i < 5; i++) {
+        ev.key = KBD_KEY_RIGHT;
+        ev.modifiers = 0;
+        editor_handle_key(&ed, &ev, &redraw);
+    }
+    size_t pos_vl0 = doc_buf_cursor(&ed.doc);
+    assert(pos_vl0 > 0 && pos_vl0 < 30);
+
+    /* Press Down -> must move to visual line 1 inside the SAME logical paragraph (not EOF!) */
+    ev.key = KBD_KEY_DOWN;
+    ev.modifiers = 0;
+    editor_handle_key(&ed, &ev, &redraw);
+    size_t pos_vl1 = doc_buf_cursor(&ed.doc);
+    assert(pos_vl1 > pos_vl0);
+    assert(pos_vl1 < doc_buf_length(&ed.doc));
+
+    /* Press Down again -> moves to visual line 2 */
+    editor_handle_key(&ed, &ev, &redraw);
+    size_t pos_vl2 = doc_buf_cursor(&ed.doc);
+    assert(pos_vl2 > pos_vl1);
+
+    /* Press Up twice -> returns to visual line 0 at the exact preserved X column */
+    ev.key = KBD_KEY_UP;
+    editor_handle_key(&ed, &ev, &redraw);
+    assert(doc_buf_cursor(&ed.doc) == pos_vl1);
+    editor_handle_key(&ed, &ev, &redraw);
+    assert(doc_buf_cursor(&ed.doc) == pos_vl0);
+
+    /* Selection with Shift+Right and Ctrl+Right, Copy (^C), Cut (^X), Paste (^V), Undo (^Z) */
+    assert(doc_buf_load(&ed.doc, "Hello 日本語 World", strlen("Hello 日本語 World")));
+    doc_buf_move_to(&ed.doc, 6); /* Before '日' */
+
+    /* Select '日' with Shift+Right, then '本' and '語' with Ctrl+Right */
+    ev.key = KBD_KEY_RIGHT;
+    ev.modifiers = KBD_MOD_SHIFT;
+    editor_handle_key(&ed, &ev, &redraw);
+    ev.modifiers = KBD_MOD_CTRL;
+    editor_handle_key(&ed, &ev, &redraw);
+    editor_handle_key(&ed, &ev, &redraw);
+
+    size_t ss = 0, se = 0;
+    assert(editor_get_selection_range(&ed, &ss, &se));
+    assert(ss == 6 && se == 15); /* "日本語" = 9 UTF-8 bytes */
+
+    /* Render with selection active (inverted black highlight) */
+    uint8_t *fb = (uint8_t *)malloc(EPD_GFX_FB_SIZE);
+    assert(fb != NULL);
+    editor_render(&ed, fb, 1000000LL, "BLE:Cirque36", 80, false);
+    assert(count_black_pixels_in_rect(fb, 16, 32, 400, 40) > 150);
+
+    /* Ctrl+C Copy */
+    ev.key = KBD_KEY_CHAR;
+    ev.ascii = 'c';
+    ev.modifiers = KBD_MOD_CTRL;
+    editor_handle_key(&ed, &ev, &redraw);
+    assert(ed.clipboard != NULL && strcmp(ed.clipboard, "日本語") == 0);
+
+    /* Ctrl+X Cut */
+    ev.ascii = 'x';
+    editor_handle_key(&ed, &ev, &redraw);
+    assert(!editor_has_selection(&ed));
+    char *txt = doc_buf_extract_all(&ed.doc, NULL);
+    assert(strcmp(txt, "Hello  World") == 0);
+    free(txt);
+
+    /* Ctrl+Z Undo restores cut text in 1 atomic step */
+    ev.ascii = 'z';
+    editor_handle_key(&ed, &ev, &redraw);
+    txt = doc_buf_extract_all(&ed.doc, NULL);
+    assert(strcmp(txt, "Hello 日本語 World") == 0);
+    free(txt);
+
+    /* Move to end and Ctrl+V Paste */
+    ev.key = KBD_KEY_END;
+    ev.modifiers = 0;
+    editor_handle_key(&ed, &ev, &redraw);
+    ev.key = KBD_KEY_CHAR;
+    ev.ascii = 'v';
+    ev.modifiers = KBD_MOD_CTRL;
+    editor_handle_key(&ed, &ev, &redraw);
+    txt = doc_buf_extract_all(&ed.doc, NULL);
+    assert(strcmp(txt, "Hello 日本語 World日本語") == 0);
+    free(txt);
+
+    /* Ctrl+A Select All + Backspace clears entire document */
+    ev.ascii = 'a';
+    ev.modifiers = KBD_MOD_CTRL;
+    editor_handle_key(&ed, &ev, &redraw);
+    assert(editor_get_selection_range(&ed, &ss, &se) && ss == 0 && se == doc_buf_length(&ed.doc));
+    ev.key = KBD_KEY_BACKSPACE;
+    ev.modifiers = 0;
+    editor_handle_key(&ed, &ev, &redraw);
+    assert(doc_buf_length(&ed.doc) == 0);
+
+    /* Search shortcuts: Ctrl+F, Ctrl+Shift+F, F3, Shift+F3 */
+    ev.key = KBD_KEY_CHAR;
+    ev.ascii = 'f';
+    ev.modifiers = KBD_MOD_CTRL;
+    assert(editor_handle_key(&ed, &ev, &redraw) == EDITOR_ACTION_SEARCH);
+    ev.modifiers = KBD_MOD_CTRL | KBD_MOD_SHIFT;
+    assert(editor_handle_key(&ed, &ev, &redraw) == EDITOR_ACTION_SEARCH_NEXT);
+    ev.key = KBD_KEY_F3;
+    ev.modifiers = 0;
+    assert(editor_handle_key(&ed, &ev, &redraw) == EDITOR_ACTION_SEARCH_NEXT);
+    ev.modifiers = KBD_MOD_SHIFT;
+    assert(editor_handle_key(&ed, &ev, &redraw) == EDITOR_ACTION_SEARCH_PREV);
+
+    free(fb);
+    editor_deinit(&ed);
+    printf("[PASS] Visual-line Up/Down (gj/gk), Shift/Ctrl selection, ^C/^X/^V/^Z/^A & ^F/F3\n");
 }
 
 int main(int argc, char **argv)
@@ -418,6 +730,9 @@ int main(int argc, char **argv)
     test_top_status_and_portrait_landscape_renders();
     test_wifi_strongest_ap_selection();
     test_submenu_ble_filtering();
+    test_trash_and_90pct_auto_purge();
+    test_global_search_and_doc_find();
+    test_editor_selection_clipboard_and_visual_lines();
 
     epd_jp_font_deinit();
     free(fbuf);

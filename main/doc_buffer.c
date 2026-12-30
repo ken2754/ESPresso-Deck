@@ -326,6 +326,105 @@ bool doc_buf_delete_next_char(doc_buffer_t *doc)
     return delete_forward_raw(doc, n, true);
 }
 
+bool doc_buf_delete_range(doc_buffer_t *doc, size_t start, size_t end)
+{
+    if (!doc || !doc->buf) return false;
+    size_t len = doc_buf_length(doc);
+    if (start > end) {
+        size_t tmp = start;
+        start = end;
+        end = tmp;
+    }
+    if (start > len) start = len;
+    if (end > len) end = len;
+
+    while (start > 0 && start < len && is_utf8_cont((uint8_t)doc_buf_char_at(doc, start))) {
+        start--;
+    }
+    while (end < len && is_utf8_cont((uint8_t)doc_buf_char_at(doc, end))) {
+        end++;
+    }
+    if (start >= end) return false;
+
+    doc_buf_move_to(doc, end);
+    return delete_backward_raw(doc, end - start, true);
+}
+
+static inline uint8_t doc_ascii_lower(uint8_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + ('a' - 'A')) : c;
+}
+
+static bool doc_match_at(const doc_buffer_t *doc, size_t pos, const char *query, size_t qlen)
+{
+    for (size_t i = 0; i < qlen; i++) {
+        uint8_t a = doc_ascii_lower((uint8_t)doc_buf_char_at(doc, pos + i));
+        uint8_t b = doc_ascii_lower((uint8_t)query[i]);
+        if (a != b) return false;
+    }
+    return true;
+}
+
+bool doc_buf_find(const doc_buffer_t *doc,
+                  const char *query,
+                  size_t start_pos,
+                  bool forward,
+                  bool wrap,
+                  size_t *out_pos)
+{
+    if (!doc || !doc->buf || !query || query[0] == '\0') return false;
+    size_t qlen = strlen(query);
+    size_t len = doc_buf_length(doc);
+    if (qlen > len) return false;
+
+    size_t max_start = len - qlen;
+    bool q_is_cont = is_utf8_cont((uint8_t)query[0]);
+
+    if (forward) {
+        size_t s = (start_pos <= len) ? start_pos : len;
+        for (size_t p = s; p <= max_start; p++) {
+            if (!q_is_cont && is_utf8_cont((uint8_t)doc_buf_char_at(doc, p))) continue;
+            if (doc_match_at(doc, p, query, qlen)) {
+                if (out_pos) *out_pos = p;
+                return true;
+            }
+        }
+        if (wrap && s > 0) {
+            size_t lim = (s < max_start + 1) ? s : (max_start + 1);
+            for (size_t p = 0; p < lim; p++) {
+                if (!q_is_cont && is_utf8_cont((uint8_t)doc_buf_char_at(doc, p))) continue;
+                if (doc_match_at(doc, p, query, qlen)) {
+                    if (out_pos) *out_pos = p;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /* Backward search */
+    size_t s = (start_pos <= max_start) ? start_pos : max_start;
+    for (size_t p = s + 1; p > 0; p--) {
+        size_t idx = p - 1;
+        if (!q_is_cont && is_utf8_cont((uint8_t)doc_buf_char_at(doc, idx))) continue;
+        if (doc_match_at(doc, idx, query, qlen)) {
+            if (out_pos) *out_pos = idx;
+            return true;
+        }
+    }
+    if (wrap && s < max_start) {
+        for (size_t p = max_start + 1; p > s + 1; p--) {
+            size_t idx = p - 1;
+            if (!q_is_cont && is_utf8_cont((uint8_t)doc_buf_char_at(doc, idx))) continue;
+            if (doc_match_at(doc, idx, query, qlen)) {
+                if (out_pos) *out_pos = idx;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool doc_buf_undo(doc_buffer_t *doc)
 {
     if (!doc || doc->undo_cursor == 0) return false;

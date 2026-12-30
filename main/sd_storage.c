@@ -398,6 +398,404 @@ esp_err_t sd_storage_write_file_atomic(const char *full_path,
 }
 
 /* ==========================================================================
+ * Trash Management & >90% Oldest-First Auto-Purge
+ * ========================================================================== */
+
+static bool pick_unique_dest_name(const char *dest_dir,
+                                  const char *base_name,
+                                  char *out_name,
+                                  size_t out_cap,
+                                  char *out_full,
+                                  size_t out_full_cap)
+{
+    if (!dest_dir || !base_name || !out_name || !out_full) return false;
+
+    int fn = snprintf(out_full, out_full_cap, "%s/%s", dest_dir, base_name);
+    if (fn <= 0 || (size_t)fn >= out_full_cap) return false;
+
+    struct stat st;
+    if (stat(out_full, &st) != 0) {
+        int nn = snprintf(out_name, out_cap, "%s", base_name);
+        return (nn > 0 && (size_t)nn < out_cap);
+    }
+
+    const char *dot = strrchr(base_name, '.');
+    size_t stem_len = (dot && dot != base_name) ? (size_t)(dot - base_name) : strlen(base_name);
+    const char *ext = (dot && dot != base_name) ? dot : "";
+    if (stem_len > 96) stem_len = 96;
+
+    for (int idx = 1; idx <= 999; idx++) {
+        char cand[SD_FILENAME_MAX];
+        int cn = snprintf(cand, sizeof(cand), "%.*s_%d%s", (int)stem_len, base_name, idx, ext);
+        if (cn <= 0 || (size_t)cn >= sizeof(cand)) continue;
+        fn = snprintf(out_full, out_full_cap, "%s/%s", dest_dir, cand);
+        if (fn <= 0 || (size_t)fn >= out_full_cap) continue;
+        if (stat(out_full, &st) != 0) {
+            int nn = snprintf(out_name, out_cap, "%s", cand);
+            return (nn > 0 && (size_t)nn < out_cap);
+        }
+    }
+    return false;
+}
+
+esp_err_t sd_storage_move_to_trash(const char *src_full_path,
+                                   const char *trash_dir,
+                                   char *out_trash_name,
+                                   size_t out_cap)
+{
+    if (!src_full_path || !trash_dir || !sd_is_ready()) return ESP_ERR_INVALID_ARG;
+
+    struct stat st;
+    if (stat(src_full_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    esp_err_t err = sd_storage_ensure_dir(trash_dir);
+    if (err != ESP_OK) return err;
+
+    const char *slash = strrchr(src_full_path, '/');
+    const char *base = slash ? (slash + 1) : src_full_path;
+    if (base[0] == '\0') return ESP_ERR_INVALID_ARG;
+
+    char chosen_name[SD_FILENAME_MAX];
+    char dst_full[512];
+    if (!pick_unique_dest_name(trash_dir, base, chosen_name, sizeof(chosen_name),
+                               dst_full, sizeof(dst_full))) {
+        return ESP_FAIL;
+    }
+
+    if (rename(src_full_path, dst_full) != 0) {
+#ifndef DECK_HOST_TEST
+        ESP_LOGE(TAG, "move_to_trash(%s -> %s) failed: %s",
+                 src_full_path, dst_full, strerror(errno));
+#endif
+        return ESP_FAIL;
+    }
+
+    if (out_trash_name && out_cap > 0) {
+        snprintf(out_trash_name, out_cap, "%s", chosen_name);
+    }
+    return ESP_OK;
+}
+
+esp_err_t sd_storage_restore_from_trash(const char *trash_dir,
+                                        const char *trash_name,
+                                        const char *dest_dir,
+                                        char *out_restored_name,
+                                        size_t out_cap)
+{
+    if (!trash_dir || !trash_name || !dest_dir || !sd_is_ready()) return ESP_ERR_INVALID_ARG;
+    if (trash_name[0] == '\0' || strchr(trash_name, '/') != NULL) return ESP_ERR_INVALID_ARG;
+
+    char src_full[512];
+    int sn = snprintf(src_full, sizeof(src_full), "%s/%s", trash_dir, trash_name);
+    if (sn <= 0 || (size_t)sn >= sizeof(src_full)) return ESP_ERR_INVALID_ARG;
+
+    struct stat st;
+    if (stat(src_full, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    esp_err_t err = sd_storage_ensure_dir(dest_dir);
+    if (err != ESP_OK) return err;
+
+    char chosen_name[SD_FILENAME_MAX];
+    char dst_full[512];
+    if (!pick_unique_dest_name(dest_dir, trash_name, chosen_name, sizeof(chosen_name),
+                               dst_full, sizeof(dst_full))) {
+        return ESP_FAIL;
+    }
+
+    if (rename(src_full, dst_full) != 0) {
+#ifndef DECK_HOST_TEST
+        ESP_LOGE(TAG, "restore_from_trash(%s -> %s) failed: %s",
+                 src_full, dst_full, strerror(errno));
+#endif
+        return ESP_FAIL;
+    }
+
+    if (out_restored_name && out_cap > 0) {
+        snprintf(out_restored_name, out_cap, "%s", chosen_name);
+    }
+    return ESP_OK;
+}
+
+typedef struct {
+    char name[SD_FILENAME_MAX];
+    size_t size;
+    time_t mtime;
+} trash_item_t;
+
+static int compare_trash_oldest_first(const void *a, const void *b)
+{
+    const trash_item_t *ta = (const trash_item_t *)a;
+    const trash_item_t *tb = (const trash_item_t *)b;
+    if (ta->mtime != tb->mtime) {
+        return (ta->mtime < tb->mtime) ? -1 : 1;
+    }
+    return strcasecmp(ta->name, tb->name);
+}
+
+esp_err_t sd_storage_purge_trash_until_under(const char *trash_dir,
+                                             uint64_t total_bytes,
+                                             uint64_t used_bytes,
+                                             int max_usage_pct,
+                                             size_t *out_deleted)
+{
+    if (out_deleted) *out_deleted = 0;
+    if (!trash_dir || max_usage_pct <= 0 || max_usage_pct >= 100) return ESP_ERR_INVALID_ARG;
+    if (!sd_is_ready()) return ESP_ERR_INVALID_STATE;
+    if (total_bytes == 0) return ESP_OK;
+
+    /* Trigger purge strictly when usage exceeds max_usage_pct (e.g. > 90%) */
+    if (used_bytes * 100ULL <= total_bytes * (uint64_t)max_usage_pct) {
+        return ESP_OK;
+    }
+
+    DIR *dir = opendir(trash_dir);
+    if (!dir) return ESP_OK;
+
+    const size_t max_items = 256;
+    trash_item_t *items = (trash_item_t *)sd_alloc(max_items * sizeof(trash_item_t));
+    if (!items) {
+        closedir(dir);
+        return ESP_ERR_NO_MEM;
+    }
+
+    size_t count = 0;
+    struct dirent *ent;
+    char full[512];
+    while ((ent = readdir(dir)) != NULL && count < max_items) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        int fn = snprintf(full, sizeof(full), "%s/%s", trash_dir, ent->d_name);
+        if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+
+        trash_item_t *it = &items[count++];
+        memset(it, 0, sizeof(*it));
+        size_t nlen = strlen(ent->d_name);
+        if (nlen >= sizeof(it->name)) nlen = sizeof(it->name) - 1;
+        memcpy(it->name, ent->d_name, nlen);
+        it->name[nlen] = '\0';
+        it->size = (size_t)st.st_size;
+        it->mtime = st.st_mtime;
+    }
+    closedir(dir);
+
+    if (count > 1) {
+        qsort(items, count, sizeof(trash_item_t), compare_trash_oldest_first);
+    }
+
+    size_t deleted = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (used_bytes * 100ULL <= total_bytes * (uint64_t)max_usage_pct) {
+            break;
+        }
+        int fn = snprintf(full, sizeof(full), "%s/%s", trash_dir, items[i].name);
+        if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+        if (unlink(full) == 0) {
+            uint64_t freed = (uint64_t)items[i].size;
+            used_bytes = (used_bytes > freed) ? (used_bytes - freed) : 0;
+            deleted++;
+#ifndef DECK_HOST_TEST
+            ESP_LOGI(TAG, "Auto-purged old trash file '%s' (%u bytes)",
+                     items[i].name, (unsigned)items[i].size);
+#endif
+        }
+    }
+
+    free(items);
+    if (out_deleted) *out_deleted = deleted;
+    return ESP_OK;
+}
+
+/* ==========================================================================
+ * Global Search across /sdcard/notes (filename & content, depth <= 4)
+ * ========================================================================== */
+
+static inline uint8_t sd_ascii_lower(uint8_t c)
+{
+    return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + ('a' - 'A')) : c;
+}
+
+static inline bool sd_is_utf8_cont(uint8_t b)
+{
+    return (b & 0xC0U) == 0x80U;
+}
+
+static bool find_ci_mem(const char *hay,
+                        size_t hay_len,
+                        const char *needle,
+                        size_t needle_len,
+                        size_t *out_pos)
+{
+    if (!hay || !needle || needle_len == 0 || needle_len > hay_len) return false;
+    bool n_is_cont = sd_is_utf8_cont((uint8_t)needle[0]);
+    size_t max_start = hay_len - needle_len;
+
+    for (size_t p = 0; p <= max_start; p++) {
+        if (!n_is_cont && sd_is_utf8_cont((uint8_t)hay[p])) continue;
+        size_t i = 0;
+        for (; i < needle_len; i++) {
+            if (sd_ascii_lower((uint8_t)hay[p + i]) != sd_ascii_lower((uint8_t)needle[i])) {
+                break;
+            }
+        }
+        if (i == needle_len) {
+            if (out_pos) *out_pos = p;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void build_search_snippet(const char *buf,
+                                 size_t buf_len,
+                                 size_t match_pos,
+                                 char *out,
+                                 size_t out_cap)
+{
+    if (!out || out_cap < 8) return;
+    out[0] = '\0';
+    if (!buf || buf_len == 0) return;
+    if (match_pos > buf_len) match_pos = 0;
+
+    size_t start = match_pos;
+    size_t back = 0;
+    while (start > 0 && back < 24 && buf[start - 1] != '\n' && buf[start - 1] != '\r') {
+        start--;
+        back++;
+    }
+    while (start < buf_len && sd_is_utf8_cont((uint8_t)buf[start])) {
+        start++;
+    }
+
+    size_t pos = 0;
+    if (start > 0 && buf[start - 1] != '\n' && buf[start - 1] != '\r' && out_cap > 4) {
+        out[pos++] = '.';
+        out[pos++] = '.';
+    }
+
+    size_t i = start;
+    while (i < buf_len && pos + 5 < out_cap) {
+        unsigned char c = (unsigned char)buf[i];
+        if (c == '\n' || c == '\r') {
+            if (i > match_pos) break;
+            out[pos++] = ' ';
+            i++;
+            continue;
+        }
+        if (c == '\t') {
+            out[pos++] = ' ';
+            i++;
+            continue;
+        }
+        size_t clen = 1;
+        if (c >= 0xF0) clen = 4;
+        else if (c >= 0xE0) clen = 3;
+        else if (c >= 0xC0) clen = 2;
+        if (i + clen > buf_len) break;
+        if (pos + clen + 3 >= out_cap) break;
+        memcpy(out + pos, buf + i, clen);
+        pos += clen;
+        i += clen;
+    }
+
+    if (i < buf_len && buf[i] != '\n' && buf[i] != '\r' && pos + 3 < out_cap) {
+        out[pos++] = '.';
+        out[pos++] = '.';
+    }
+    out[pos] = '\0';
+}
+
+static void global_search_rec(const char *abs_dir,
+                              const char *rel_prefix,
+                              int depth,
+                              const char *query,
+                              size_t qlen,
+                              sd_search_hit_t *out_hits,
+                              size_t max_hits,
+                              size_t *io_count)
+{
+    if (depth > SD_MAX_DIR_DEPTH || *io_count >= max_hits) return;
+    DIR *dir = opendir(abs_dir);
+    if (!dir) return;
+
+    struct dirent *ent;
+    char full[512];
+    char rel[512];
+    while ((ent = readdir(dir)) != NULL && *io_count < max_hits) {
+        if (ent->d_name[0] == '.') continue; /* Skip dotfiles / .trash / .sync / .meta */
+
+        int fn = snprintf(full, sizeof(full), "%s/%s", abs_dir, ent->d_name);
+        if (fn <= 0 || (size_t)fn >= sizeof(full)) continue;
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+
+        int rn = (rel_prefix && rel_prefix[0])
+                     ? snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, ent->d_name)
+                     : snprintf(rel, sizeof(rel), "%s", ent->d_name);
+        if (rn <= 0 || (size_t)rn >= SD_REL_PATH_MAX) continue;
+
+        if (S_ISDIR(st.st_mode)) {
+            if (depth < SD_MAX_DIR_DEPTH) {
+                global_search_rec(full, rel, depth + 1, query, qlen,
+                                  out_hits, max_hits, io_count);
+            }
+            continue;
+        }
+
+        if (!S_ISREG(st.st_mode)) continue;
+        if (!has_ext(ent->d_name, ".md") && !has_ext(ent->d_name, ".txt")) continue;
+
+        bool name_matched = find_ci_mem(ent->d_name, strlen(ent->d_name), query, qlen, NULL);
+        char *fbuf = NULL;
+        size_t flen = 0;
+        bool content_matched = false;
+        size_t match_pos = 0;
+
+        if (sd_storage_read_file(full, &fbuf, &flen, 256 * 1024) == ESP_OK && fbuf) {
+            content_matched = find_ci_mem(fbuf, flen, query, qlen, &match_pos);
+        }
+
+        if (content_matched || name_matched) {
+            sd_search_hit_t *hit = &out_hits[(*io_count)++];
+            memset(hit, 0, sizeof(*hit));
+            memcpy(hit->rel_path, rel, (size_t)rn + 1);
+            hit->byte_offset = content_matched ? match_pos : 0;
+            hit->name_match = name_matched;
+            if (fbuf && flen > 0) {
+                build_search_snippet(fbuf, flen, hit->byte_offset,
+                                     hit->snippet, sizeof(hit->snippet));
+            } else {
+                snprintf(hit->snippet, sizeof(hit->snippet), "%s", "(ファイル名一致)");
+            }
+        }
+        free(fbuf);
+    }
+    closedir(dir);
+}
+
+esp_err_t sd_storage_global_search(const char *root_dir,
+                                   const char *query,
+                                   sd_search_hit_t *out_hits,
+                                   size_t max_hits,
+                                   size_t *out_count)
+{
+    if (!root_dir || !query || query[0] == '\0' || !out_hits || !out_count || max_hits == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *out_count = 0;
+    if (!sd_is_ready()) return ESP_ERR_INVALID_STATE;
+
+    size_t count = 0;
+    global_search_rec(root_dir, "", 0, query, strlen(query), out_hits, max_hits, &count);
+    *out_count = count;
+    return ESP_OK;
+}
+
+/* ==========================================================================
  * ESP-IDF SDSPI Hardware Mount
  * ========================================================================== */
 #ifndef DECK_HOST_TEST
@@ -448,6 +846,7 @@ esp_err_t sd_storage_init(void)
     sd_storage_ensure_dir(SD_SYNC_DIR);
     sd_storage_ensure_dir(SD_HISTORY_DIR);
     sd_storage_ensure_dir(SD_META_DIR);
+    sd_storage_ensure_dir(SD_TRASH_DIR);
     return ESP_OK;
 }
 
@@ -467,6 +866,35 @@ void sd_storage_deinit(void)
 bool sd_storage_is_mounted(void)
 {
     return s_sd_card != NULL;
+}
+
+esp_err_t sd_storage_get_usage(uint64_t *out_total_bytes, uint64_t *out_used_bytes)
+{
+    if (!out_total_bytes || !out_used_bytes) return ESP_ERR_INVALID_ARG;
+    *out_total_bytes = 0;
+    *out_used_bytes = 0;
+    if (!s_sd_card) return ESP_ERR_INVALID_STATE;
+
+    uint64_t total = 0;
+    uint64_t free_b = 0;
+    esp_err_t err = esp_vfs_fat_info(SD_MOUNT_POINT, &total, &free_b);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_vfs_fat_info failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    *out_total_bytes = total;
+    *out_used_bytes = (total >= free_b) ? (total - free_b) : 0;
+    return ESP_OK;
+}
+
+esp_err_t sd_storage_auto_purge_trash_if_needed(size_t *out_deleted)
+{
+    if (out_deleted) *out_deleted = 0;
+    uint64_t total = 0, used = 0;
+    esp_err_t err = sd_storage_get_usage(&total, &used);
+    if (err != ESP_OK || total == 0) return err;
+    return sd_storage_purge_trash_until_under(SD_TRASH_DIR, total, used,
+                                              SD_TRASH_AUTO_PURGE_PCT, out_deleted);
 }
 
 #endif /* !DECK_HOST_TEST */
