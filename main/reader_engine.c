@@ -1060,6 +1060,23 @@ int reader_doc_page_task_line(const reader_doc_t *rd, size_t page_idx, int task_
     return -1;
 }
 
+int reader_doc_global_task_index(const reader_doc_t *rd, int line_idx)
+{
+    if (!rd || !rd->lines || line_idx < 0 || (size_t)line_idx >= rd->line_count) {
+        return -1;
+    }
+    if (!(rd->lines[line_idx].flags & READER_LINE_FLAG_TASK_ITEM)) {
+        return -1;
+    }
+    int idx = 0;
+    for (int li = 0; li < line_idx; li++) {
+        if (rd->lines[li].flags & READER_LINE_FLAG_TASK_ITEM) {
+            idx++;
+        }
+    }
+    return idx;
+}
+
 bool reader_doc_toggle_task_in_markdown(char *utf8_buf,
                                         size_t len,
                                         uint32_t mark_offset,

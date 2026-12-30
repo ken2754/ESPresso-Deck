@@ -38,6 +38,12 @@ esp_err_t set_google_token_json(const char *json_str);
 esp_err_t get_gdrive_folder(char *buf, size_t max_len);
 esp_err_t set_gdrive_folder(const char *folder_str);
 
+esp_err_t get_task_list_name(char *buf, size_t max_len);
+esp_err_t set_task_list_name(const char *name_str);
+
+esp_err_t get_cal_name(char *buf, size_t max_len);
+esp_err_t set_cal_name(const char *name_str);
+
 #ifdef __cplusplus
 }
 #endif

@@ -32,7 +32,12 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
         }
 
         if (ctx->has_selection) {
-            if (ctx->sel_is_dir) {
+            if (ctx->is_today_doc) {
+                push_item(out_items, max_items, &n, SUB_ACT_OPEN_READER, "TODAY.md を開く");
+                if (ctx->sd_mounted) {
+                    push_item(out_items, max_items, &n, SUB_ACT_TODAY_SYNC, "Calendar/Tasks 同期");
+                }
+            } else if (ctx->sel_is_dir) {
                 push_item(out_items, max_items, &n, SUB_ACT_ENTER_DIR, "フォルダを開く");
                 if (ctx->ble_connected) {
                     push_item(out_items, max_items, &n, SUB_ACT_RENAME_ENTRY, "フォルダ名変更 (英数)");
@@ -67,7 +72,7 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
         }
         if (ctx->sd_mounted) {
             push_item(out_items, max_items, &n, SUB_ACT_OPEN_TRASH, "ゴミ箱を開く");
-            push_item(out_items, max_items, &n, SUB_ACT_DRIVE_SYNC, "Google Drive 双方向同期");
+            push_item(out_items, max_items, &n, SUB_ACT_DRIVE_SYNC, "全同期 (Drive + Cal/Tasks)");
         }
         push_item(out_items, max_items, &n, SUB_ACT_TOGGLE_ROTATION, "画面回転 (横 ↔ 縦)");
         push_item(out_items, max_items, &n, SUB_ACT_FULL_REFRESH, "画面フルリフレッシュ");
@@ -80,19 +85,23 @@ size_t submenu_build(const submenu_ctx_t *ctx, submenu_item_t *out_items, size_t
     if (ctx->view == SUBMENU_VIEW_READER) {
         push_item(out_items, max_items, &n, SUB_ACT_GOTO_FILE_LIST,
                   ctx->in_trash ? "ゴミ箱へ戻る" : "ノート一覧へ戻る");
-        if (ctx->ble_connected && !ctx->in_trash) {
+        if (ctx->ble_connected && !ctx->in_trash && !ctx->is_today_doc) {
             push_item(out_items, max_items, &n, SUB_ACT_GOTO_EDITOR, "編集モードへ切替");
         }
         if (ctx->ble_connected) {
             push_item(out_items, max_items, &n, SUB_ACT_SEARCH_DOC, "ドキュメント内検索");
         }
-        if (!ctx->in_trash) {
+        if (!ctx->in_trash && !ctx->is_today_doc) {
             push_item(out_items, max_items, &n, SUB_ACT_GEMINI_ALL, "Gemini 漢字変換 (全文)");
         }
         push_item(out_items, max_items, &n, SUB_ACT_READER_TOGGLE_MD, "表示切替 (MD ↔ TXT)");
         push_item(out_items, max_items, &n, SUB_ACT_CYCLE_FONT, "文字サイズ切替 (16/20/24px)");
         if (ctx->sd_mounted && !ctx->in_trash) {
-            push_item(out_items, max_items, &n, SUB_ACT_DRIVE_SYNC, "Google Drive 双方向同期");
+            if (ctx->is_today_doc) {
+                push_item(out_items, max_items, &n, SUB_ACT_TODAY_SYNC, "Calendar/Tasks 同期");
+            } else {
+                push_item(out_items, max_items, &n, SUB_ACT_DRIVE_SYNC, "Google Drive 双方向同期");
+            }
         }
         push_item(out_items, max_items, &n, SUB_ACT_TOGGLE_ROTATION, "画面回転 (横 ↔ 縦)");
         push_item(out_items, max_items, &n, SUB_ACT_FULL_REFRESH, "画面フルリフレッシュ");

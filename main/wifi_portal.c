@@ -25,6 +25,8 @@ static const char *TAG = "WIFI_PORTAL";
 #define NVS_KEY_GEMINI_MODEL    "gemini_mdl"
 #define NVS_KEY_GOOGLE_TOKEN    "g_token"
 #define NVS_KEY_GDRIVE_FOLDER   "gdrive_dir"
+#define NVS_KEY_TASK_LIST       "task_list"
+#define NVS_KEY_CAL_NAME        "cal_name"
 
 static httpd_handle_t s_server = NULL;
 static esp_netif_t *s_ap_netif = NULL;
@@ -82,6 +84,10 @@ esp_err_t get_google_token_json(char *buf, size_t max_len) { return nvs_get_stri
 esp_err_t set_google_token_json(const char *json_str)   { return nvs_set_string_opt(NVS_KEY_GOOGLE_TOKEN, json_str); }
 esp_err_t get_gdrive_folder(char *buf, size_t max_len)  { return nvs_get_string_def(NVS_KEY_GDRIVE_FOLDER, "", buf, max_len); }
 esp_err_t set_gdrive_folder(const char *folder_str)     { return nvs_set_string_opt(NVS_KEY_GDRIVE_FOLDER, folder_str); }
+esp_err_t get_task_list_name(char *buf, size_t max_len) { return nvs_get_string_def(NVS_KEY_TASK_LIST, "", buf, max_len); }
+esp_err_t set_task_list_name(const char *name_str)      { return nvs_set_string_opt(NVS_KEY_TASK_LIST, name_str); }
+esp_err_t get_cal_name(char *buf, size_t max_len)       { return nvs_get_string_def(NVS_KEY_CAL_NAME, "", buf, max_len); }
+esp_err_t set_cal_name(const char *name_str)            { return nvs_set_string_opt(NVS_KEY_CAL_NAME, name_str); }
 
 bool has_google_token_json(void)
 {
@@ -208,11 +214,14 @@ static void html_escape(const char *src, char *dst, size_t dst_cap)
 static esp_err_t portal_get_handler(httpd_req_t *req)
 {
     char tz[48] = {0}, gmodel[64] = {0}, gdir[128] = {0}, gkey[128] = {0};
-    char tz_esc[96], gmodel_esc[128], gdir_esc[256];
+    char tlist[64] = {0}, caln[64] = {0};
+    char tz_esc[96], gmodel_esc[128], gdir_esc[256], tlist_esc[128], caln_esc[128];
     int sleep_min = 15;
     get_timezone(tz, sizeof(tz));
     get_gemini_model(gmodel, sizeof(gmodel));
     get_gdrive_folder(gdir, sizeof(gdir));
+    get_task_list_name(tlist, sizeof(tlist));
+    get_cal_name(caln, sizeof(caln));
     get_sleep_timeout_min(&sleep_min);
     bool has_gkey = (get_gemini_api_key(gkey, sizeof(gkey)) == ESP_OK && gkey[0] != '\0');
     bool has_tok = has_google_token_json();
@@ -220,6 +229,8 @@ static esp_err_t portal_get_handler(httpd_req_t *req)
     html_escape(tz, tz_esc, sizeof(tz_esc));
     html_escape(gmodel, gmodel_esc, sizeof(gmodel_esc));
     html_escape(gdir, gdir_esc, sizeof(gdir_esc));
+    html_escape(tlist, tlist_esc, sizeof(tlist_esc));
+    html_escape(caln, caln_esc, sizeof(caln_esc));
 
     const wifi_credential_t *creds = NULL;
     int ncreds = wifi_manager_get_credentials(&creds);
@@ -272,6 +283,8 @@ static esp_err_t portal_get_handler(httpd_req_t *req)
         "<label>Gemini Model</label>"
         "<input name='gemini_model' value='%s' placeholder='gemini-3.8-flash / gemini-helium'>"
         "<label>Google Drive Folder (ID / URL / Name)</label><input name='gdrive_dir' value='%s' placeholder='Folder ID, Drive URL, or folder name'>"
+        "<label>Google Tasks List Name (blank = all lists)</label><input name='task_list' value='%s' placeholder='Leave blank to fetch all task lists'>"
+        "<label>Google Calendar Name (blank = primary)</label><input name='cal_name' value='%s' placeholder='primary'>"
         "<label>Google OAuth token.json (%s)</label>"
         "<textarea name='g_token' rows='4' placeholder='Paste token.json from tools/generate_token.py (leave blank to keep)'></textarea>"
         "<label>Timezone</label><input name='tz' value='%s'>"
@@ -281,6 +294,8 @@ static esp_err_t portal_get_handler(httpd_req_t *req)
         has_gkey ? "Configured" : "Not Set",
         gmodel_esc,
         gdir_esc,
+        tlist_esc,
+        caln_esc,
         has_tok ? "Configured" : "Not Set",
         tz_esc,
         sleep_min);
@@ -376,7 +391,7 @@ static esp_err_t portal_post_save_handler(httpd_req_t *req)
         }
     }
 
-    char gkey[128], gmodel[64], gdir[128], tz[48], sleep_s[16];
+    char gkey[128], gmodel[64], gdir[128], tlist[64], caln[64], tz[48], sleep_s[16];
     char *gtok = (char *)calloc(1, 2560);
 
     if (extract_form_field(body, "gemini_key", gkey, sizeof(gkey)) && gkey[0] != '\0') {
@@ -387,6 +402,12 @@ static esp_err_t portal_post_save_handler(httpd_req_t *req)
     }
     if (extract_form_field(body, "gdrive_dir", gdir, sizeof(gdir))) {
         set_gdrive_folder(gdir);
+    }
+    if (extract_form_field(body, "task_list", tlist, sizeof(tlist))) {
+        set_task_list_name(tlist);
+    }
+    if (extract_form_field(body, "cal_name", caln, sizeof(caln))) {
+        set_cal_name(caln);
     }
     if (gtok && extract_form_field(body, "g_token", gtok, 2560) && gtok[0] != '\0') {
         set_google_token_json(gtok);

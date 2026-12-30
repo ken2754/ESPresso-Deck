@@ -41,6 +41,7 @@ typedef enum {
     SUB_ACT_READER_TOGGLE_MD,
     SUB_ACT_CYCLE_FONT,
     SUB_ACT_DRIVE_SYNC,
+    SUB_ACT_TODAY_SYNC,
     SUB_ACT_TOGGLE_ROTATION,
     SUB_ACT_FULL_REFRESH,
     SUB_ACT_BLE_SCAN,
@@ -63,6 +64,7 @@ typedef struct {
     bool has_selection;      /* true when cursor highlights a file or folder in file list */
     bool sel_is_dir;
     bool sel_dir_is_empty;
+    bool is_today_doc;       /* true when TODAY.md is selected (file list) or open (reader) */
 } submenu_ctx_t;
 
 /**

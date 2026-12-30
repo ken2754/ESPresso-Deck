@@ -26,11 +26,12 @@ Waveshare **ESP32-S3-ePaper-3.97**（800×480 SSD1677 / 16MB Flash / 8MB Octal P
   - SoftAP 設定ポータル（`ESPresso-Deck-Setup` / `http://192.168.4.1`）で **最大 5 つの Wi-Fi AP**・Gemini API キー・モデル（デフォルト **`gemini-3.8-flash`**、`gemini-helium` 切替可）・Google OAuth `token.json`・Google Drive フォルダ設定を NVS に保存（ロータリー `UP` を押しながら起動、または `Ctrl+Shift+W`）
   - 通常執筆・閲覧時は Wi-Fi RF を完全停止し、通信時のみ周辺 AP を高速スキャン → 登録済み（最大 5 件）の中で **最も電波強度（RSSI）が高い AP のチャンネル／BSSID へ直接接続** → SNTP 時刻合わせ → 完了後に即切断
   - カーソル段落変換 (`Ctrl+Shift+K`) および文書全体の段落・見出し境界チャンク変換 (`Ctrl+K`)、Markdown 記法保持プロンプト、変換前の `/sdcard/.history/*.bak` 自動バックアップ、変換直後の確定 (`Enter`) / ロールバック (`Esc` / `Ctrl+Z`) 確認 UI
-- **Phase 5（完了）: Google Drive 任意ディレクトリ 3-Way 双方向同期 & スリープ運用**
-  - `ESPresso` 踏襲の Refresh Token 方式（[tools/generate_token.py](tools/generate_token.py) で `drive` スコープの `token.json` を生成し Web ポータルから登録）
+- **Phase 5（完了）: Google Drive 3-Way 双方向同期・Google Calendar & Tasks (`TODAY.md`) 統合・スリープ運用**
+  - `ESPresso` 踏襲の Refresh Token 方式（[tools/generate_token.py](tools/generate_token.py) で `drive` / `calendar` / `tasks` スコープの `token.json` を生成し Web ポータルから登録）
   - 任意の Google Drive フォルダを **フォルダ ID / フォルダ URL / フォルダ名** のいずれでも指定可能（フォルダ名指定で未作成なら自動作成、最大 4 階層のサブディレクトリ再帰同期対応）
   - `/sdcard/.sync/state.json` ベースライン＋RFC 1321 MD5 による **3-Way 双方向同期**：双方変更時はローカル版を `*.conflict-YYYYMMDD-HHMM.md` に退避して Drive にもアップロードしデータ消失を防止、削除時は Drive 側をゴミ箱移動（`trashed=true`）・ローカル側は `.history/` にバックアップ
-  - エディタ/リーダーで `Ctrl+G`、ノート一覧で `g` またはロータリー `UP` 長押しによりオンデマンド Wi-Fi 接続→同期→即 Wi-Fi 切断
+  - **特殊文書 `[TODAY] TODAY.md`（Google Calendar & Tasks 統合）**：ルートのノート一覧先頭に固定表示され、当日のカレンダー予定（時刻昇順＋終日予定）と Google Tasks（`ESPresso` 継承のコロン／全角コロンタグ・末尾数字シーケンシャルタグ最小番号フィルタ・未来日非表示・当日完了表示・GTD 優先順ソート・最大 100 タスク＋50 予定）を見出し・区切り線付きの 1 文書としてリーダー閲覧可能。オフラインでチェックボックスを ON/OFF した変更は `/sdcard/.meta/today_state.json` に記録され、同期時に Google Tasks API へ自動反映
+  - **`TODAY.md` 閲覧中の同期 (`Ctrl+G` / サブメニュー)** は Calendar/Tasks のみ高速同期、**ノート一覧からの同期 (`g` / ロータリー `UP` 長押し / サブメニュー)** は Google Drive ＋ Calendar/Tasks を 1 回のオンデマンド Wi-Fi 接続で一括同期→即切断
   - スリープ遷移時はドキュメントを自動保存してリーダー表示へ切替え、メニューからのスリープ時はドキュメント件数・最終更新日時・最終同期日時を表示するスプラッシュ画面を描画（復帰時は直前の画面を復元＋BLE 自動スキャン）
 
 ## 操作ショートカット（US 配列 & ロータリーボタン）
@@ -60,7 +61,7 @@ Waveshare **ESP32-S3-ePaper-3.97**（800×480 SSD1677 / 16MB Flash / 8MB Octal P
 | 操作（キーボード / ロータリー） | 動作 |
 |---|---|
 | `↑` `↓` `k` `j` / ロータリー `UP` `DOWN` | カーソル移動（編集・リネーム後は対象ドキュメントへ自動追従） |
-| `Enter` / ロータリー `PUSH` | 新規ノート作成 / フォルダへ移動 / ドキュメントを開く |
+| `Enter` / ロータリー `PUSH` | 新規ノート作成 / `[TODAY] TODAY.md` を開く / フォルダへ移動 / ドキュメントを開く |
 | `r` | ドキュメントをリーダー表示で開く |
 | `/` / `Ctrl+F` | **全ノート横断検索**（ファイル名・本文、EN・かな・カナ入力対応） |
 | `BS` / `←` / `h` | 上のフォルダへ戻る（ゴミ箱表示中はノート一覧へ戻る） |
@@ -70,13 +71,13 @@ Waveshare **ESP32-S3-ePaper-3.97**（800×480 SSD1677 / 16MB Flash / 8MB Octal P
 | `f` | 新規フォルダ作成（最大 4 階層まで・英数のみ） |
 | `d` | 選択中フォルダの削除（**中身が空の場合のみ有効**） |
 | サブメニュー「ゴミ箱へ移動」 / 「ゴミ箱を開く」 | ドキュメントを `/sdcard/.trash` へ移動 / ゴミ箱から閲覧・復元（SD 使用量が **90% 超** の時のみ、90% 以下になるまで最終更新日時の古い順に自動削除） |
-| `g` (`Ctrl+G`) / ロータリー `UP` 長押し | Google Drive 双方向同期 |
+| `g` (`Ctrl+G`) / ロータリー `UP` 長押し | **全同期（Google Drive ＋ Calendar/Tasks）** |
 | `Ctrl+R` / `Ctrl+L` | 横↔縦回転 / Full Refresh |
 | `BOOT` 短押し / 長押し | **コンテキストサブメニュー表示**（モーダル表示中は閉じる） / **手動 Full Refresh** |
 | ロータリー `PUSH` 長押し | BLE キーボードスキャン開始 |
-| `Esc` | 直前のエディタへ戻る（BLE 未接続時はリーダーへ） |
+| `Esc` | 直前のエディタへ戻る（BLE 未接続時・`TODAY.md` はリーダーへ） |
 
-> **BLE キーボード未接続時**: `[+] 新規ノート作成`・編集モード遷移・文書/フォルダ名変更・新規フォルダ作成・検索などキーボード必須の項目と表示は自動的に非表示・無効化され、`BOOT` 短押しサブメニュー＋ロータリー操作のみで閲覧・フォルダ移動・ゴミ箱操作（移動/復元）・空フォルダ削除・Google Drive 同期・画面回転・BLE 再スキャン・設定ポータル起動まで完結します。
+> **BLE キーボード未接続時**: `[+] 新規ノート作成`・編集モード遷移・文書/フォルダ名変更・新規フォルダ作成・検索などキーボード必須の項目と表示は自動的に非表示・無効化され、`BOOT` 短押しサブメニュー＋ロータリー操作のみで閲覧・`TODAY.md` チェック操作・フォルダ移動・ゴミ箱操作（移動/復元）・空フォルダ削除・同期・画面回転・BLE 再スキャン・設定ポータル起動まで完結します。
 
 ### テキスト / Markdown リーダー
 | 操作（キーボード / ロータリー） | 動作 |
@@ -84,14 +85,14 @@ Waveshare **ESP32-S3-ePaper-3.97**（800×480 SSD1677 / 16MB Flash / 8MB Octal P
 | `↓` `j` / ロータリー `DOWN` | ページ内にチェックボックスがあれば次のチェックボックス行へ移動（末尾で次ページへ）、なければ次のページ |
 | `↑` `k` / ロータリー `UP` | チェックボックス行選択中は前へ移動（先頭で選択解除）、未選択なら前のページ |
 | `→` `PageDown` / `←` `PageUp` `BS` | ページ単位で次／前のページへ直接移動 |
-| ロータリー `PUSH` / `Enter` / `Space` / `x` | チェックボックス行フォーカス時は **`[ ]` ↔ `[x]` をトグルして即時保存**（キーボード未接続でも操作可）／未フォーカス時のロータリー `PUSH` はしおり保存してノート一覧へ |
+| ロータリー `PUSH` / `Enter` / `Space` / `x` | チェックボックス行フォーカス時は **`[ ]` ↔ `[x]` をトグルして即時保存**（`TODAY.md` では次回同期時に Google Tasks へ反映）／未フォーカス時のロータリー `PUSH` はしおり保存してノート一覧へ |
 | `/` (`Ctrl+F`) / `n` (`F3`) / `N` (`Shift+F3`) | ドキュメント内検索 / 次の一致ページへ / 前の一致ページへ |
 | `m` / ロータリー `DOWN` 長押し | Markdown 描画 ↔ プレーンテキスト切替 |
 | `1` `2` `3` / ロータリー `UP` 長押し | フォントサイズ切替 |
 | `r` (`Ctrl+R`) / ロータリー `PUSH` 長押し | 横↔縦回転 |
-| `Ctrl+K` / サブメニュー「Gemini 漢字変換 (全文)」 | ドキュメント全体の Gemini 漢字変換（BLE 未接続でもロータリー押下で確定・BOOT 短押しで取消可能） |
-| `Ctrl+G` | Google Drive 双方向同期 |
-| `e` (`Ctrl+M`) | エディタへ戻る（BLE キーボード接続時かつ通常ノートのみ有効） |
+| `Ctrl+K` / サブメニュー「Gemini 漢字変換 (全文)」 | ドキュメント全体の Gemini 漢字変換（通常ノートのみ、BLE 未接続でもロータリー押下で確定・BOOT 短押しで取消可能） |
+| `Ctrl+G` | 同期（`TODAY.md` 閲覧中は **Calendar/Tasks のみ高速同期**、通常ノートは Google Drive 同期） |
+| `e` (`Ctrl+M`) | エディタへ戻る（BLE キーボード接続時かつ通常ノートのみ有効、`TODAY.md` はリーダー専用） |
 | `BOOT` 短押し / 長押し | **コンテキストサブメニュー表示**（モーダル表示中は閉じる） / **手動 Full Refresh** |
 | `Esc` (`Ctrl+O`) | チェックボックス選択解除（未選択時はしおり保存してノート一覧へ） |
 
@@ -106,14 +107,14 @@ pip install -r tools/requirements.txt
 python3 tools/gen_jp_fonts.py
 ```
 
-### 2. Google Drive 同期用 OAuth トークン生成（任意）
+### 2. Google 連携用 OAuth トークン生成（任意）
 
-1. Google Cloud Console で Google Drive API を有効化し、OAuth 2.0 クライアント ID（デスクトップアプリ）の `credentials.json` を配置します（`.gitignore` 対象）。
-2. PC 上で以下を実行して `token.json` を生成します：
+1. Google Cloud Console で Google Drive API・Google Calendar API・Google Tasks API を有効化し、OAuth 2.0 クライアント ID（デスクトップアプリ）の `credentials.json` を配置します（`.gitignore` 対象）。
+2. PC 上で以下を実行して `token.json` を生成します（`ESPresso` で生成済みの `drive`/`calendar`/`tasks` 付き `token.json` もそのまま利用可能です）：
    ```bash
    python3 tools/generate_token.py
    ```
-3. 端末の SoftAP 設定ポータル（`ESPresso-Deck-Setup` / `http://192.168.4.1`）で `token.json` の内容と同期先フォルダ（ID / URL / フォルダ名）を登録します。
+3. 端末の SoftAP 設定ポータル（`ESPresso-Deck-Setup` / `http://192.168.4.1`）で `token.json` の内容・同期先 Drive フォルダ（ID / URL / フォルダ名）・任意のタスクリスト名／カレンダー名を登録します。
 
 ### 3. ビルド & フラッシュ（ESP-IDF v5.x）
 
@@ -127,7 +128,7 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 ### 4. ホスト側ユニットテスト
 
-フォントキャッシュ・ZMK NKRO パーサ・ローマ字エンジン・Gap Buffer・Markdown リーダー・Gemini 漢字変換・Google Drive 3-Way 同期・ファイル管理＆縦横レイアウト・サブメニューを PC 上で一括検証できます（Phase 4・5 テストは `libcjson-dev` が必要です）：
+フォントキャッシュ・ZMK NKRO パーサ・ローマ字エンジン・Gap Buffer・Markdown リーダー・Gemini 漢字変換・Google Drive 3-Way 同期・`TODAY.md` Calendar/Tasks GTD フィルタ・ファイル管理＆縦横レイアウト・サブメニューを PC 上で一括検証できます（Phase 4・5・Today テストは `libcjson-dev` が必要です）：
 
 ```bash
 mkdir -p tests/host/build
@@ -160,6 +161,13 @@ gcc -O2 -Wall -Wextra -Werror -DEPDF_HOST_TEST -DDECK_HOST_TEST -Imain -I/usr/in
     main/jp_input.c main/doc_buffer.c main/epd_jp_font.c main/epd_gfx.c \
     -lcjson -o tests/host/build/test_phase5
 ./tests/host/build/test_phase5 main/jp_fonts.bin
+
+gcc -O2 -Wall -Wextra -Werror -DEPDF_HOST_TEST -DDECK_HOST_TEST -DMD4C_USE_UTF8 \
+    -Imain -Icomponents/md4c -I/usr/include/cjson \
+    tests/host/test_today_sync.c main/today_sync.c main/reader_engine.c \
+    main/submenu_model.c components/md4c/md4c.c main/epd_jp_font.c main/epd_gfx.c \
+    -lcjson -o tests/host/build/test_today_sync
+./tests/host/build/test_today_sync main/jp_fonts.bin
 
 gcc -O2 -Wall -Wextra -Werror -DEPDF_HOST_TEST -DDECK_HOST_TEST -DMD4C_USE_UTF8 \
     -Imain -Icomponents/md4c \

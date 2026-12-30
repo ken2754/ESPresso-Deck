@@ -19,6 +19,7 @@ idf_component_register(
         "google_client.c"
         "gemini_kanji.c"
         "gdrive_sync.c"
+        "today_sync.c"
         "submenu_model.c"
     REQUIRES
         md4c

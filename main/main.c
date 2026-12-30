@@ -38,6 +38,7 @@
 #include "rtc_pcf85063.h"
 #include "sd_storage.h"
 #include "submenu_model.h"
+#include "today_sync.h"
 #include "wifi_manager.h"
 #include "wifi_portal.h"
 
@@ -107,6 +108,8 @@ static app_view_t s_view = APP_VIEW_FILE_LIST;
 static app_overlay_t s_overlay = OVERLAY_NONE;
 static char s_current_rel_dir[SD_REL_PATH_MAX] = {0};
 static bool s_in_trash_view = false;
+static bool s_is_today_doc = false;
+static today_state_t s_today_state;
 static sd_file_entry_t s_files[FILE_LIST_MAX_ITEMS];
 static size_t s_file_count = 0;
 static int s_file_cursor = 0;
@@ -356,7 +359,7 @@ static bool has_kbd(void)
 
 static void leave_reader_to_editor(void)
 {
-    if (!has_kbd() || s_in_trash_view) return;
+    if (!has_kbd() || s_in_trash_view || s_is_today_doc) return;
     save_reader_bookmark();
     editor_set_font_size(&s_editor, s_editor.font_size_idx);
     s_view = APP_VIEW_EDITOR;
@@ -457,12 +460,17 @@ static bool toggle_focused_reader_checkbox(void)
     bool now_checked = false;
     bool ok = reader_doc_toggle_task_in_markdown(all, len, ln->task_mark_offset, &now_checked);
     if (ok) {
+        int global_task_idx = s_is_today_doc ? reader_doc_global_task_index(&s_reader, line_idx) : -1;
         size_t prev_cur = doc_buf_cursor(&s_editor.doc);
         if (doc_buf_load(&s_editor.doc, all, len)) {
             if (prev_cur <= len) doc_buf_move_to(&s_editor.doc, prev_cur);
             reader_doc_set_task_checked(&s_reader, line_idx, now_checked);
             if (!save_current_document(false)) {
                 show_banner("保存エラー", "SDカードへ書き込めませんでした", 2500000LL);
+            } else if (s_is_today_doc && global_task_idx >= 0) {
+                if (today_state_toggle_task(&s_today_state, (size_t)global_task_idx, now_checked)) {
+                    today_state_save_file(TODAY_STATE_PATH, &s_today_state);
+                }
             }
         }
     }
@@ -494,6 +502,12 @@ static int file_list_new_note_row(void)
     return has_kbd() ? 0 : -1;
 }
 
+static int file_list_today_row(void)
+{
+    if (s_in_trash_view || s_current_rel_dir[0] != '\0') return -1;
+    return has_kbd() ? 1 : 0;
+}
+
 static int file_list_parent_row(void)
 {
     if (s_in_trash_view) return 0; /* [..] ノート一覧へ戻る */
@@ -505,8 +519,9 @@ static int file_list_prefix_rows(void)
 {
     if (s_in_trash_view) return 1;
     int rows = 0;
-    if (has_kbd()) rows++;                    /* [+] New Note (BLE keyboard only) */
-    if (s_current_rel_dir[0] != '\0') rows++; /* [..] Parent folder */
+    if (has_kbd()) rows++;                       /* [+] New Note (BLE keyboard only) */
+    if (file_list_today_row() >= 0) rows++;      /* [TODAY] TODAY.md (root only) */
+    if (s_current_rel_dir[0] != '\0') rows++;    /* [..] Parent folder */
     return rows;
 }
 
@@ -535,6 +550,11 @@ static const sd_file_entry_t *file_list_selected_entry(void)
 static bool select_entry_by_name(const char *name)
 {
     if (!name || name[0] == '\0') return false;
+    int today_row = file_list_today_row();
+    if (today_row >= 0 && strcmp(name, TODAY_DOC_NAME) == 0) {
+        s_file_cursor = today_row;
+        return true;
+    }
     int pfx = file_list_prefix_rows();
     for (size_t i = 0; i < s_file_count; i++) {
         if (strcmp(s_files[i].name, name) == 0) {
@@ -549,6 +569,7 @@ static void create_new_note(void)
 {
     if (!has_kbd()) return;
     s_in_trash_view = false;
+    s_is_today_doc = false;
     s_reader_has_match = false;
     clear_kanji_rollback();
     if (s_view == APP_VIEW_READER) save_reader_bookmark();
@@ -576,6 +597,30 @@ static void create_new_note(void)
     s_view = APP_VIEW_EDITOR;
 }
 
+static void open_today_document(void)
+{
+    clear_kanji_rollback();
+    if (s_view == APP_VIEW_READER) save_reader_bookmark();
+    if (!s_in_trash_view && doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
+
+    if (sd_storage_is_mounted()) {
+        today_state_load_file(TODAY_STATE_PATH, &s_today_state);
+    }
+    size_t len = 0;
+    char *md = today_load_markdown_or_placeholder(TODAY_DOC_PATH, &len);
+    if (md) {
+        doc_buf_load(&s_editor.doc, md, len);
+        free(md);
+    } else {
+        doc_buf_clear(&s_editor.doc);
+    }
+    editor_set_file(&s_editor, TODAY_DOC_NAME, TODAY_DOC_PATH);
+    s_in_trash_view = false;
+    s_is_today_doc = true;
+    s_reader_has_match = false;
+    enter_reader_view(true);
+}
+
 static void open_note_entry(const sd_file_entry_t *ent, bool open_in_reader)
 {
     if (!ent || ent->is_dir) return;
@@ -593,6 +638,7 @@ static void open_note_entry(const sd_file_entry_t *ent, bool open_in_reader)
         doc_buf_load(&s_editor.doc, buf, len);
         free(buf);
         editor_set_file(&s_editor, ent->name, full);
+        s_is_today_doc = false;
         s_reader_has_match = false;
         if (open_in_reader || s_in_trash_view || !has_kbd()) {
             enter_reader_view(!s_in_trash_view);
@@ -1044,6 +1090,7 @@ static void render_file_list_view(const char *ble_status, int bat_pct, bool is_c
 
         clamp_file_cursor();
         int new_row = file_list_new_note_row();
+        int today_row = file_list_today_row();
         int parent_row = file_list_parent_row();
         int pfx = file_list_prefix_rows();
         int total_items = file_list_total_rows();
@@ -1070,6 +1117,30 @@ static void render_file_list_view(const char *ble_status, int bat_pct, bool is_c
                 if (i == new_row) {
                     epd_gfx_draw_text_truncated(s_draw_fb, 18, y + 3, w - 36,
                                                 "[+] 新規ノート作成", f20, fg);
+                } else if (i == today_row) {
+                    int name_max_w = w - 36;
+                    if (f16) {
+                        char ts[32];
+                        size_t pend = today_state_pending_count(&s_today_state);
+                        if (s_today_state.last_sync_epoch > 0) {
+                            char raw_ts[24];
+                            format_entry_mtime((time_t)s_today_state.last_sync_epoch, compact,
+                                               raw_ts, sizeof(raw_ts));
+                            if (pend > 0) snprintf(ts, sizeof(ts), "*%s", raw_ts);
+                            else snprintf(ts, sizeof(ts), "%s", raw_ts);
+                        } else {
+                            snprintf(ts, sizeof(ts), "未同期");
+                        }
+                        int tsw = epd_gfx_measure_text(f16, ts);
+                        int ts_x = w - 18 - tsw;
+                        int ts_y = y + (row_h - f16->line_height) / 2;
+                        epd_gfx_draw_text(s_draw_fb, ts_x, ts_y, ts, f16, fg);
+                        name_max_w = ts_x - 28;
+                    }
+                    if (name_max_w > 24) {
+                        epd_gfx_draw_text_truncated(s_draw_fb, 18, y + 3, name_max_w,
+                                                    "[TODAY] TODAY.md", f20, fg);
+                    }
                 } else if (i == parent_row) {
                     epd_gfx_draw_text_truncated(s_draw_fb, 18, y + 3, w - 36,
                                                 s_in_trash_view ? "[..] ノート一覧へ戻る" : "[..] 上のフォルダへ",
@@ -1395,9 +1466,27 @@ static void gdrive_progress_cb(const char *status_msg, void *ctx)
     render_ui(false);
 }
 
-static void run_gdrive_sync_impl(void *arg)
+typedef enum {
+    SYNC_MODE_DRIVE_ONLY = 0,
+    SYNC_MODE_TODAY_ONLY,
+    SYNC_MODE_ALL,
+} sync_mode_t;
+
+static void today_progress_cb(const char *status_line, void *user_ctx)
 {
-    (void)arg;
+    (void)user_ctx;
+    if (status_line && status_line[0]) {
+        show_banner("Calendar/Tasks 同期", status_line, 30000000LL);
+        render_ui(false);
+    }
+}
+
+static void run_sync_impl(void *arg)
+{
+    sync_mode_t mode = (sync_mode_t)(uintptr_t)arg;
+    bool do_drive = (mode == SYNC_MODE_DRIVE_ONLY || mode == SYNC_MODE_ALL);
+    bool do_today = (mode == SYNC_MODE_TODAY_ONLY || mode == SYNC_MODE_ALL);
+
     s_overlay = OVERLAY_NONE;
     clear_kanji_rollback();
 
@@ -1419,7 +1508,7 @@ static void run_gdrive_sync_impl(void *arg)
         save_current_document(false);
     }
 
-    /* 2. On-demand Wi-Fi connect */
+    /* 2. On-demand Wi-Fi connect (single session for Drive and/or Calendar+Tasks) */
     set_sync_banner("Wi-Fi 接続中...", 30000000LL);
     render_ui(false);
 
@@ -1432,28 +1521,56 @@ static void run_gdrive_sync_impl(void *arg)
 
     sntp_sync_init();
 
-    /* Compute active relative path under SD_NOTES_DIR (if any) */
-    const char *active_rel = NULL;
-    size_t notes_prefix_len = strlen(SD_NOTES_DIR);
-    if (strncmp(s_editor.full_path, SD_NOTES_DIR "/", notes_prefix_len + 1) == 0) {
-        active_rel = s_editor.full_path + notes_prefix_len + 1;
+    gdrive_sync_stats_t dstats;
+    memset(&dstats, 0, sizeof(dstats));
+    char derr_msg[64] = {0};
+    esp_err_t d_err = ESP_OK;
+
+    if (do_drive) {
+        const char *active_rel = NULL;
+        size_t notes_prefix_len = strlen(SD_NOTES_DIR);
+        if (!s_is_today_doc && strncmp(s_editor.full_path, SD_NOTES_DIR "/", notes_prefix_len + 1) == 0) {
+            active_rel = s_editor.full_path + notes_prefix_len + 1;
+        }
+        d_err = gdrive_sync_run(active_rel, gdrive_progress_cb, NULL,
+                                &dstats, derr_msg, sizeof(derr_msg));
     }
 
-    gdrive_sync_stats_t stats;
-    memset(&stats, 0, sizeof(stats));
-    char err_msg[64] = {0};
+    today_sync_summary_t tsum;
+    memset(&tsum, 0, sizeof(tsum));
+    bool t_ok = true;
 
-    esp_err_t serr = gdrive_sync_run(active_rel, gdrive_progress_cb, NULL,
-                                     &stats, err_msg, sizeof(err_msg));
+    if (do_today) {
+        char tlist[64] = {0}, caln[64] = {0};
+        get_task_list_name(tlist, sizeof(tlist));
+        get_cal_name(caln, sizeof(caln));
+        t_ok = today_sync_run(tlist, caln, today_progress_cb, NULL, &tsum);
+    }
 
     /* 3. Immediately shut down Wi-Fi RF for power saving & clean BLE coexistence */
     google_http_close_client();
     wifi_manager_disconnect();
 
-    /* 4. Refresh SD listing, check >90% trash auto-purge & reload current file if updated */
-    sd_storage_auto_purge_trash_if_needed(NULL);
-    refresh_file_list();
-    if (stats.current_file_updated && s_editor.full_path[0]) {
+    /* 4. Refresh SD listing, check >90% trash auto-purge & reload active file if updated */
+    if (do_today && t_ok) {
+        today_state_load_file(TODAY_STATE_PATH, &s_today_state);
+    }
+    if (do_drive) {
+        sd_storage_auto_purge_trash_if_needed(NULL);
+        refresh_file_list();
+    }
+
+    if (do_today && t_ok && s_is_today_doc) {
+        size_t len = 0;
+        char *md = today_load_markdown_or_placeholder(TODAY_DOC_PATH, &len);
+        if (md) {
+            doc_buf_load(&s_editor.doc, md, len);
+            free(md);
+            if (s_view == APP_VIEW_READER) {
+                relayout_reader(0);
+            }
+        }
+    } else if (do_drive && dstats.current_file_updated && !s_is_today_doc && s_editor.full_path[0]) {
         char *buf = NULL;
         size_t len = 0;
         if (sd_storage_read_file(s_editor.full_path, &buf, &len, DOC_BUF_MAX_CAPACITY - 4096) == ESP_OK && buf) {
@@ -1469,7 +1586,7 @@ static void run_gdrive_sync_impl(void *arg)
         }
     }
 
-    if (serr == ESP_OK) {
+    if ((do_drive && d_err == ESP_OK) || (do_today && t_ok)) {
         time_t now_t = time(NULL);
         if (now_t >= 1700000000) {
             nvs_handle_t h;
@@ -1481,29 +1598,71 @@ static void run_gdrive_sync_impl(void *arg)
         }
     }
 
-    if (serr == ESP_OK || stats.summary[0] != '\0') {
-        const char *msg = stats.summary[0] ? stats.summary : "Google Drive 同期完了";
-        if (s_view == APP_VIEW_EDITOR) {
-            set_sync_banner("", 0);
-            editor_set_toast(&s_editor, msg, esp_timer_get_time(), 4000000LL);
+    char banner[160] = {0};
+    if (mode == SYNC_MODE_TODAY_ONLY) {
+        if (t_ok) {
+            if (tsum.pushed_tasks > 0 || tsum.push_errors > 0) {
+                snprintf(banner, sizeof(banner), "Today同期完了 (予定%d / タスク%d / 送信%d)",
+                         tsum.event_count, tsum.task_count, tsum.pushed_tasks);
+            } else {
+                snprintf(banner, sizeof(banner), "Today同期完了 (予定%d / タスク%d)",
+                         tsum.event_count, tsum.task_count);
+            }
         } else {
-            set_sync_banner(msg, 4000000LL);
+            snprintf(banner, sizeof(banner), "Today同期失敗: %.80s",
+                     tsum.error_msg[0] ? tsum.error_msg : "通信エラー");
+        }
+    } else if (mode == SYNC_MODE_ALL) {
+        if (d_err == ESP_OK && t_ok) {
+            snprintf(banner, sizeof(banner), "全同期完了 (Today: 予定%d/タスク%d)",
+                     tsum.event_count, tsum.task_count);
+        } else if (d_err == ESP_OK && !t_ok) {
+            snprintf(banner, sizeof(banner), "Drive完了 / Today失敗: %.64s",
+                     tsum.error_msg[0] ? tsum.error_msg : "エラー");
+        } else if (d_err != ESP_OK && t_ok) {
+            snprintf(banner, sizeof(banner), "Today完了 / Drive失敗: %.64s",
+                     derr_msg[0] ? derr_msg : "エラー");
+        } else {
+            snprintf(banner, sizeof(banner), "同期失敗: %.80s",
+                     derr_msg[0] ? derr_msg : (tsum.error_msg[0] ? tsum.error_msg : "通信エラー"));
         }
     } else {
-        const char *msg = err_msg[0] ? err_msg : "Google Drive 同期失敗";
-        if (s_view == APP_VIEW_EDITOR) {
-            set_sync_banner("", 0);
-            editor_set_toast(&s_editor, msg, esp_timer_get_time(), 4000000LL);
+        if (d_err == ESP_OK || dstats.summary[0] != '\0') {
+            snprintf(banner, sizeof(banner), "%s",
+                     dstats.summary[0] ? dstats.summary : "Google Drive 同期完了");
         } else {
-            set_sync_banner(msg, 4000000LL);
+            snprintf(banner, sizeof(banner), "%s",
+                     derr_msg[0] ? derr_msg : "Google Drive 同期失敗");
         }
+    }
+
+    if (s_view == APP_VIEW_EDITOR) {
+        set_sync_banner("", 0);
+        editor_set_toast(&s_editor, banner, esp_timer_get_time(), 4000000LL);
+    } else {
+        set_sync_banner(banner, 4000000LL);
     }
     render_ui(s_view != APP_VIEW_EDITOR);
 }
 
+static void run_sync(sync_mode_t mode)
+{
+    run_on_net_worker(run_sync_impl, (void *)(uintptr_t)mode);
+}
+
 static void run_gdrive_sync(void)
 {
-    run_on_net_worker(run_gdrive_sync_impl, NULL);
+    run_sync(SYNC_MODE_DRIVE_ONLY);
+}
+
+static void run_today_sync(void)
+{
+    run_sync(SYNC_MODE_TODAY_ONLY);
+}
+
+static void run_all_sync(void)
+{
+    run_sync(SYNC_MODE_ALL);
 }
 
 /* ---------- Session Persistence & Sleep Splash Screen ---------- */
@@ -2200,6 +2359,7 @@ static void open_search_hit(const sd_search_hit_t *hit, bool force_reader)
     if (!hit || hit->rel_path[0] == '\0') return;
     s_overlay = OVERLAY_NONE;
     s_in_trash_view = false;
+    s_is_today_doc = false;
     clear_kanji_rollback();
     if (s_view == APP_VIEW_READER) save_reader_bookmark();
     if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
@@ -2275,16 +2435,24 @@ static void open_submenu(void)
     ctx.can_create_dir = (!s_in_trash_view) && (sd_storage_path_depth(s_current_rel_dir) < SD_MAX_DIR_DEPTH);
 
     if (s_view == APP_VIEW_FILE_LIST) {
-        const sd_file_entry_t *sel = file_list_selected_entry();
-        if (sel) {
+        int today_row = file_list_today_row();
+        if (today_row >= 0 && s_file_cursor == today_row) {
             ctx.has_selection = true;
-            ctx.sel_is_dir = sel->is_dir;
-            if (sel->is_dir && ctx.sd_mounted && !s_in_trash_view) {
-                char dir_full[448];
-                build_current_item_path(sel->name, dir_full, sizeof(dir_full));
-                ctx.sel_dir_is_empty = sd_storage_is_dir_empty(dir_full);
+            ctx.is_today_doc = true;
+        } else {
+            const sd_file_entry_t *sel = file_list_selected_entry();
+            if (sel) {
+                ctx.has_selection = true;
+                ctx.sel_is_dir = sel->is_dir;
+                if (sel->is_dir && ctx.sd_mounted && !s_in_trash_view) {
+                    char dir_full[448];
+                    build_current_item_path(sel->name, dir_full, sizeof(dir_full));
+                    ctx.sel_dir_is_empty = sd_storage_is_dir_empty(dir_full);
+                }
             }
         }
+    } else if (s_view == APP_VIEW_READER) {
+        ctx.is_today_doc = s_is_today_doc;
     }
 
     s_submenu_count = submenu_build(&ctx, s_submenu_items, SUBMENU_MAX_ITEMS);
@@ -2306,11 +2474,15 @@ static void execute_submenu_action(void)
     s_overlay = OVERLAY_NONE;
 
     const sd_file_entry_t *sel = (s_view == APP_VIEW_FILE_LIST) ? file_list_selected_entry() : NULL;
+    bool today_selected = (s_view == APP_VIEW_FILE_LIST &&
+                           file_list_today_row() >= 0 &&
+                           s_file_cursor == file_list_today_row());
     bool force_full = false;
 
     switch (act) {
         case SUB_ACT_OPEN_READER:
-            if (sel && !sel->is_dir) open_note_entry(sel, true);
+            if (today_selected) open_today_document();
+            else if (sel && !sel->is_dir) open_note_entry(sel, true);
             break;
         case SUB_ACT_OPEN_EDITOR:
             if (has_kbd() && !s_in_trash_view && sel && !sel->is_dir) open_note_entry(sel, false);
@@ -2379,7 +2551,7 @@ static void execute_submenu_action(void)
             return_to_file_list(s_editor.filename);
             break;
         case SUB_ACT_GOTO_EDITOR:
-            if (has_kbd() && !s_in_trash_view) {
+            if (has_kbd() && !s_in_trash_view && !s_is_today_doc) {
                 leave_reader_to_editor();
                 force_full = true;
             }
@@ -2398,7 +2570,8 @@ static void execute_submenu_action(void)
             }
             break;
         case SUB_ACT_GEMINI_ALL:
-            if (!s_in_trash_view && (s_view == APP_VIEW_EDITOR || s_view == APP_VIEW_READER)) {
+            if (!s_in_trash_view && !s_is_today_doc &&
+                (s_view == APP_VIEW_EDITOR || s_view == APP_VIEW_READER)) {
                 run_gemini_conversion(true);
                 return;
             }
@@ -2420,7 +2593,11 @@ static void execute_submenu_action(void)
             }
             break;
         case SUB_ACT_DRIVE_SYNC:
-            run_gdrive_sync();
+            if (s_view == APP_VIEW_FILE_LIST) run_all_sync();
+            else run_gdrive_sync();
+            return;
+        case SUB_ACT_TODAY_SYNC:
+            run_today_sync();
             return;
         case SUB_ACT_TOGGLE_ROTATION: {
             epd_rotation_t cur = epd_gfx_get_rotation();
@@ -2463,10 +2640,13 @@ static void execute_submenu_action(void)
 static void handle_file_list_select(bool force_reader)
 {
     int new_row = file_list_new_note_row();
+    int today_row = file_list_today_row();
     int parent_row = file_list_parent_row();
 
     if (new_row >= 0 && s_file_cursor == new_row) {
         create_new_note();
+    } else if (today_row >= 0 && s_file_cursor == today_row) {
+        open_today_document();
     } else if (parent_row >= 0 && s_file_cursor == parent_row) {
         navigate_parent_dir();
     } else {
@@ -2499,7 +2679,7 @@ static void handle_reader_kbd(const kbd_event_t *evt, bool *out_need_render, boo
         char lc = (evt->ascii >= 'A' && evt->ascii <= 'Z') ? (char)(evt->ascii + 32) : evt->ascii;
         switch (lc) {
             case 'm':
-                if (has_kbd() && !s_in_trash_view) {
+                if (has_kbd() && !s_in_trash_view && !s_is_today_doc) {
                     leave_reader_to_editor();
                     *out_need_render = true;
                     *out_force_full = true;
@@ -2516,7 +2696,7 @@ static void handle_reader_kbd(const kbd_event_t *evt, bool *out_need_render, boo
                 *out_need_render = true;
                 return;
             case 'k':
-                if (!s_in_trash_view) run_gemini_conversion(true);
+                if (!s_in_trash_view && !s_is_today_doc) run_gemini_conversion(true);
                 return;
             case 'r': {
                 int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
@@ -2532,7 +2712,10 @@ static void handle_reader_kbd(const kbd_event_t *evt, bool *out_need_render, boo
                 *out_force_full = true;
                 return;
             case 'g':
-                if (!s_in_trash_view) run_gdrive_sync();
+                if (!s_in_trash_view) {
+                    if (s_is_today_doc) run_today_sync();
+                    else run_gdrive_sync();
+                }
                 return;
             case '1': case '2': case '3': {
                 int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
@@ -2611,7 +2794,7 @@ static void handle_reader_kbd(const kbd_event_t *evt, bool *out_need_render, boo
             } else if (evt->ascii == 'G') {
                 s_reader_page = (pages > 0) ? (pages - 1) : 0; s_reader_task_cursor = -1; *out_need_render = true;
             } else if (evt->ascii == 'e') {
-                if (has_kbd() && !s_in_trash_view) {
+                if (has_kbd() && !s_in_trash_view && !s_is_today_doc) {
                     leave_reader_to_editor();
                     *out_need_render = true;
                     *out_force_full = true;
@@ -2973,7 +3156,7 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
                 *out_force_full = true;
                 return;
             } else if (lc == 'g' && !s_in_trash_view) {
-                run_gdrive_sync();
+                run_all_sync();
                 return;
             } else if (lc == 'n' && !s_in_trash_view) {
                 create_new_note();
@@ -3046,12 +3229,12 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
                 }
             }
         } else if (evt->key == KBD_KEY_CHAR && (evt->ascii == 'g' || evt->ascii == 'G')) {
-            if (!s_in_trash_view) run_gdrive_sync();
+            if (!s_in_trash_view) run_all_sync();
         } else if (evt->key == KBD_KEY_ESC) {
             if (s_in_trash_view) {
                 navigate_parent_dir();
                 *out_need_render = true;
-            } else if (has_kbd() && s_editor.filename[0] != '\0') {
+            } else if (has_kbd() && !s_is_today_doc && s_editor.filename[0] != '\0') {
                 s_view = APP_VIEW_EDITOR;
                 *out_need_render = true;
             } else if (s_editor.filename[0] != '\0') {
@@ -3229,7 +3412,7 @@ static void handle_button_event(const input_event_t *evt)
         case INPUT_EVENT_ROTARY_UP_LONG:
             if (s_overlay != OVERLAY_NONE) break;
             if (s_view == APP_VIEW_FILE_LIST && !s_in_trash_view) {
-                run_gdrive_sync();
+                run_all_sync();
             } else if (s_view == APP_VIEW_READER) {
                 int pm = reader_doc_permille_for_page(&s_reader, s_reader_page);
                 s_reader_font_idx = (s_reader_font_idx + 1) % 3;
@@ -3421,6 +3604,10 @@ void app_main(void)
 
     ESP_ERROR_CHECK(editor_init(&s_editor) ? ESP_OK : ESP_ERR_NO_MEM);
     reader_doc_init(&s_reader);
+    ESP_ERROR_CHECK(today_state_init(&s_today_state) ? ESP_OK : ESP_ERR_NO_MEM);
+    if (sd_storage_is_mounted()) {
+        today_state_load_file(TODAY_STATE_PATH, &s_today_state);
+    }
 
     if (has_saved_sess && saved_sess.full_path[0] != '\0') {
         size_t notes_len = strlen(SD_NOTES_DIR);
@@ -3440,16 +3627,33 @@ void app_main(void)
     refresh_file_list();
     bool doc_loaded = false;
     if (has_saved_sess && saved_sess.full_path[0] != '\0' && sd_storage_is_mounted()) {
-        char *buf = NULL;
-        size_t len = 0;
-        if (sd_storage_read_file(saved_sess.full_path, &buf, &len, DOC_BUF_MAX_CAPACITY - 4096) == ESP_OK && buf) {
-            doc_buf_load(&s_editor.doc, buf, len);
-            free(buf);
-            editor_set_file(&s_editor, saved_sess.filename, saved_sess.full_path);
-            doc_loaded = true;
-            select_entry_by_name(saved_sess.filename);
-            ESP_LOGI(TAG, "Restored session doc '%s' (saved view=%u)",
-                     saved_sess.filename, (unsigned)saved_sess.view);
+        if (strcmp(saved_sess.full_path, TODAY_DOC_PATH) == 0 ||
+            strcmp(saved_sess.filename, TODAY_DOC_NAME) == 0) {
+            size_t len = 0;
+            char *md = today_load_markdown_or_placeholder(TODAY_DOC_PATH, &len);
+            if (md) {
+                doc_buf_load(&s_editor.doc, md, len);
+                free(md);
+                editor_set_file(&s_editor, TODAY_DOC_NAME, TODAY_DOC_PATH);
+                s_is_today_doc = true;
+                doc_loaded = true;
+                select_entry_by_name(TODAY_DOC_NAME);
+                ESP_LOGI(TAG, "Restored session doc 'TODAY.md' (saved view=%u)",
+                         (unsigned)saved_sess.view);
+            }
+        } else {
+            char *buf = NULL;
+            size_t len = 0;
+            if (sd_storage_read_file(saved_sess.full_path, &buf, &len, DOC_BUF_MAX_CAPACITY - 4096) == ESP_OK && buf) {
+                doc_buf_load(&s_editor.doc, buf, len);
+                free(buf);
+                editor_set_file(&s_editor, saved_sess.filename, saved_sess.full_path);
+                s_is_today_doc = false;
+                doc_loaded = true;
+                select_entry_by_name(saved_sess.filename);
+                ESP_LOGI(TAG, "Restored session doc '%s' (saved view=%u)",
+                         saved_sess.filename, (unsigned)saved_sess.view);
+            }
         }
     }
     if (!doc_loaded) {

@@ -118,6 +118,11 @@ size_t reader_doc_page_task_count(const reader_doc_t *rd, size_t page_idx);
 int reader_doc_page_task_line(const reader_doc_t *rd, size_t page_idx, int task_idx);
 
 /**
+ * @brief Return 0-based global task index across the entire document for line_idx (or -1).
+ */
+int reader_doc_global_task_index(const reader_doc_t *rd, int line_idx);
+
+/**
  * @brief Toggle the single '[ ]' <-> '[x]' mark byte at mark_offset in a Markdown buffer.
  * @return true if toggled cleanly, writing new checked state to *out_now_checked.
  */
