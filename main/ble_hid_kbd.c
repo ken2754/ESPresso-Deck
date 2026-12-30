@@ -964,8 +964,9 @@ static void ble_on_sync(void)
         s_own_addr_type = BLE_OWN_ADDR_PUBLIC;
     }
     s_synced = true;
-    ESP_LOGI(TAG, "NimBLE synced (own_addr_type=%u). Starting initial keyboard scan...", (unsigned)s_own_addr_type);
-    ble_hid_kbd_start_scan(15);
+    esp_err_t serr = ble_hid_kbd_start_scan(20);
+    ESP_LOGI(TAG, "NimBLE synced (own_addr_type=%u). Initial/wakeup scan: %s",
+             (unsigned)s_own_addr_type, esp_err_to_name(serr));
 }
 
 static void ble_on_reset(int reason)
@@ -1026,8 +1027,10 @@ esp_err_t ble_hid_kbd_init(QueueHandle_t key_event_queue)
 
     ble_store_config_init();
 
-    nimble_port_freertos_init(nimble_host_task);
+    /* Mark initialized BEFORE starting NimBLE host task so ble_on_sync() can
+     * immediately trigger the initial/wakeup BLE scan without racing. */
     s_initialized = true;
+    nimble_port_freertos_init(nimble_host_task);
     ESP_LOGI(TAG, "Direct NimBLE HOGP Host initialized.");
     return ESP_OK;
 }

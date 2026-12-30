@@ -1,7 +1,9 @@
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include "driver/gpio.h"
@@ -16,6 +18,7 @@
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 
 #include "ble_hid_kbd.h"
@@ -41,6 +44,9 @@ static const char *TAG = "DECK_MAIN";
 
 #define AUTO_SAVE_DELAY_US      (5 * 1000 * 1000LL)
 #define FILE_LIST_MAX_ITEMS     32
+#define NVS_STATE_NS            "deck_state"
+#define NVS_KEY_SESSION         "session"
+#define NVS_KEY_LAST_SYNC       "last_sync"
 
 typedef enum {
     APP_VIEW_EDITOR = 0,
@@ -53,6 +59,13 @@ typedef enum {
     OVERLAY_GEMINI_MENU,
     OVERLAY_GEMINI_CONFIRM,
 } app_overlay_t;
+
+typedef struct {
+    uint8_t view;          /* app_view_t to restore on wakeup (READER or FILE_LIST) */
+    uint8_t rotation;      /* epd_rotation_t */
+    char filename[128];
+    char full_path[256];
+} deck_session_state_t;
 
 static i2c_master_bus_handle_t s_i2c_bus = NULL;
 static SemaphoreHandle_t s_i2c_mutex = NULL;
@@ -691,6 +704,18 @@ static void run_gdrive_sync(void)
         }
     }
 
+    if (serr == ESP_OK) {
+        time_t now_t = time(NULL);
+        if (now_t >= 1700000000) {
+            nvs_handle_t h;
+            if (nvs_open(NVS_STATE_NS, NVS_READWRITE, &h) == ESP_OK) {
+                nvs_set_i64(h, NVS_KEY_LAST_SYNC, (int64_t)now_t);
+                nvs_commit(h);
+                nvs_close(h);
+            }
+        }
+    }
+
     if (serr == ESP_OK || stats.summary[0] != '\0') {
         const char *msg = stats.summary[0] ? stats.summary : "Google Drive 同期完了";
         if (s_view == APP_VIEW_EDITOR) {
@@ -709,6 +734,194 @@ static void run_gdrive_sync(void)
         }
     }
     render_ui(true);
+}
+
+/* ---------- Session Persistence & Sleep Splash Screen ---------- */
+
+static void save_session_state(app_view_t restore_view)
+{
+    deck_session_state_t st;
+    memset(&st, 0, sizeof(st));
+    st.view = (uint8_t)restore_view;
+    st.rotation = (uint8_t)epd_gfx_get_rotation();
+    strncpy(st.filename, s_editor.filename, sizeof(st.filename) - 1);
+    strncpy(st.full_path, s_editor.full_path, sizeof(st.full_path) - 1);
+
+    nvs_handle_t h;
+    if (nvs_open(NVS_STATE_NS, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_blob(h, NVS_KEY_SESSION, &st, sizeof(st));
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static bool load_session_state(deck_session_state_t *out)
+{
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    nvs_handle_t h;
+    if (nvs_open(NVS_STATE_NS, NVS_READONLY, &h) != ESP_OK) return false;
+    size_t sz = sizeof(*out);
+    esp_err_t err = nvs_get_blob(h, NVS_KEY_SESSION, out, &sz);
+    nvs_close(h);
+    return (err == ESP_OK && sz == sizeof(*out));
+}
+
+static int64_t load_last_sync_epoch(void)
+{
+    int64_t ts = 0;
+    nvs_handle_t h;
+    if (nvs_open(NVS_STATE_NS, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_i64(h, NVS_KEY_LAST_SYNC, &ts);
+        nvs_close(h);
+    }
+    return ts;
+}
+
+static bool has_doc_ext(const char *name)
+{
+    if (!name || name[0] == '.') return false;
+    size_t n = strlen(name);
+    return (n > 3 && strcasecmp(name + n - 3, ".md") == 0) ||
+           (n > 4 && strcasecmp(name + n - 4, ".txt") == 0);
+}
+
+static void scan_notes_summary_rec(const char *dir_path, int depth,
+                                   size_t *io_count, time_t *io_latest_mtime)
+{
+    if (depth > 4) return;
+    DIR *dir = opendir(dir_path);
+    if (!dir) return;
+
+    struct dirent *ent;
+    char full[512];
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+
+        if (S_ISDIR(st.st_mode)) {
+            scan_notes_summary_rec(full, depth + 1, io_count, io_latest_mtime);
+        } else if (S_ISREG(st.st_mode) && has_doc_ext(ent->d_name)) {
+            (*io_count)++;
+            if (st.st_mtime > *io_latest_mtime) {
+                *io_latest_mtime = st.st_mtime;
+            }
+        }
+    }
+    closedir(dir);
+}
+
+static void format_local_datetime(time_t epoch, const char *empty_str, char *out, size_t cap)
+{
+    if (epoch >= 1700000000) {
+        struct tm tm;
+        localtime_r(&epoch, &tm);
+        snprintf(out, cap, "%04d/%02d/%02d %02d:%02d",
+                 tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                 tm.tm_hour, tm.tm_min);
+    } else {
+        snprintf(out, cap, "%s", empty_str);
+    }
+}
+
+static void render_sleep_splash_screen(void)
+{
+    epd_gfx_clear(s_draw_fb, EPD_GFX_WHITE);
+
+    const epd_font_t *f32b = epd_jp_font_get("jp_32_bold");
+    const epd_font_t *f20b = epd_jp_font_get("jp_20_bold");
+    const epd_font_t *f20  = epd_jp_font_get("jp_20_reg");
+    const epd_font_t *f16  = epd_jp_font_get("jp_16_reg");
+
+    int w = epd_gfx_width();
+    int h = epd_gfx_height();
+
+    size_t doc_count = 0;
+    time_t latest_mtime = 0;
+    bool sd_ok = sd_storage_is_mounted();
+    if (sd_ok) {
+        scan_notes_summary_rec(SD_NOTES_DIR, 0, &doc_count, &latest_mtime);
+    }
+
+    int64_t last_sync = load_last_sync_epoch();
+    int bat_pct = pmic_get_battery_percentage();
+    bool charging = pmic_is_charging();
+
+    char doc_val[48];
+    if (sd_ok) snprintf(doc_val, sizeof(doc_val), "%u 件", (unsigned)doc_count);
+    else snprintf(doc_val, sizeof(doc_val), "SD 未マウント");
+
+    char upd_val[48];
+    format_local_datetime(latest_mtime, "--", upd_val, sizeof(upd_val));
+
+    char sync_val[48];
+    format_local_datetime((time_t)last_sync, "未同期", sync_val, sizeof(sync_val));
+
+    char bat_val[48];
+    if (bat_pct >= 0) {
+        snprintf(bat_val, sizeof(bat_val), charging ? "%d%% (充電中)" : "%d%%", bat_pct);
+    } else {
+        snprintf(bat_val, sizeof(bat_val), "--");
+    }
+
+    /* Centered vertical layout adapting to both 800x480 landscape & 480x800 portrait */
+    int card_w = (w > 540) ? 500 : (w - 48);
+    int card_h = 168;
+    int block_h = 56 + 24 + 22 + card_h + 44;
+    int top_y = (h - block_h) / 2;
+    if (top_y < 24) top_y = 24;
+
+    if (f32b) {
+        const char *title = "ESPresso-Deck";
+        int tw = epd_gfx_measure_text(f32b, title);
+        epd_gfx_draw_text(s_draw_fb, (w - tw) / 2, top_y, title, f32b, EPD_GFX_BLACK);
+    }
+    int sub_y = top_y + 46;
+    if (f16) {
+        const char *sub = "Japanese Writer's Deck";
+        int sw = epd_gfx_measure_text(f16, sub);
+        epd_gfx_draw_text(s_draw_fb, (w - sw) / 2, sub_y, sub, f16, EPD_GFX_BLACK);
+    }
+
+    int card_x = (w - card_w) / 2;
+    int card_y = sub_y + 34;
+    epd_gfx_rounded_rect(s_draw_fb, card_x, card_y, card_w, card_h, 8, EPD_GFX_BLACK);
+    epd_gfx_rounded_rect(s_draw_fb, card_x + 1, card_y + 1, card_w - 2, card_h - 2, 7, EPD_GFX_BLACK);
+
+    const char *labels[4] = { "ドキュメント数", "最終更新日時", "最終同期日時", "バッテリー" };
+    const char *values[4] = { doc_val, upd_val, sync_val, bat_val };
+    int row_h = 38;
+    int ry = card_y + 12;
+
+    for (int i = 0; i < 4; i++) {
+        if (f20b) {
+            epd_gfx_draw_text(s_draw_fb, card_x + 22, ry, labels[i], f20b, EPD_GFX_BLACK);
+        }
+        if (f20) {
+            int vw = epd_gfx_measure_text(f20, values[i]);
+            epd_gfx_draw_text(s_draw_fb, card_x + card_w - 22 - vw, ry, values[i], f20, EPD_GFX_BLACK);
+        }
+        if (i < 3) {
+            epd_gfx_hline(s_draw_fb, card_x + 18, ry + row_h - 6, card_w - 36, EPD_GFX_BLACK);
+        }
+        ry += row_h;
+    }
+
+    if (f16) {
+        char now_str[48];
+        time_t now_t = time(NULL);
+        char footer[96];
+        if (now_t >= 1700000000) {
+            format_local_datetime(now_t, "", now_str, sizeof(now_str));
+            snprintf(footer, sizeof(footer), "SLEEP  |  %s  |  BOOT ボタンで復帰", now_str);
+        } else {
+            snprintf(footer, sizeof(footer), "SLEEP  |  BOOT ボタンで復帰");
+        }
+        int fw = epd_gfx_measure_text(f16, footer);
+        epd_gfx_draw_text(s_draw_fb, (w - fw) / 2, card_y + card_h + 24, footer, f16, EPD_GFX_BLACK);
+    }
 }
 
 static void launch_setup_portal(void)
@@ -740,10 +953,42 @@ static void launch_setup_portal(void)
 
 static void enter_deep_sleep(void)
 {
-    ESP_LOGI(TAG, "Entering Deep Sleep...");
+    ESP_LOGI(TAG, "Entering Deep Sleep (view=%d)...", (int)s_view);
     clear_kanji_rollback();
-    if (s_view == APP_VIEW_READER) save_reader_bookmark();
-    else if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
+
+    app_view_t sleep_view = s_view;
+    if (sleep_view == APP_VIEW_EDITOR) {
+        /* Flush pending romaji, save document, then switch to Reader view before sleeping */
+        char tail[32];
+        size_t tn = jp_input_flush(&s_editor.jp, false, tail, sizeof(tail));
+        if (tn > 0) doc_buf_insert(&s_editor.doc, tail, tn);
+        if (doc_buf_is_dirty(&s_editor.doc)) save_current_document(false);
+
+        size_t dlen = doc_buf_length(&s_editor.doc);
+        size_t cur = doc_buf_cursor(&s_editor.doc);
+        int cursor_permille = (dlen > 0) ? (int)((cur * 1000ULL) / dlen) : 0;
+        if (cursor_permille > 1000) cursor_permille = 1000;
+
+        /* Preserve previous reader font/raw preference if a bookmark exists, jump near cursor */
+        reader_bookmark_t bm;
+        if (bookmarks_load(s_editor.filename, &bm)) {
+            s_reader_font_idx = bm.font_size_idx;
+            s_reader_raw_mode = bm.raw_text;
+        } else {
+            s_reader_raw_mode = false;
+        }
+        relayout_reader(cursor_permille);
+        s_view = APP_VIEW_READER;
+        sleep_view = APP_VIEW_READER;
+        save_reader_bookmark();
+        save_session_state(APP_VIEW_READER);
+    } else if (sleep_view == APP_VIEW_READER) {
+        save_reader_bookmark();
+        save_session_state(APP_VIEW_READER);
+    } else {
+        /* Sleeping from File List (Menu) -> restore File List on wakeup, show Splash Screen */
+        save_session_state(APP_VIEW_FILE_LIST);
+    }
 
     s_epd_task_stop = true;
     if (s_epd_task_handle) {
@@ -751,14 +996,12 @@ static void enter_deep_sleep(void)
         vTaskDelay(pdMS_TO_TICKS(150));
     }
 
-    if (s_view == APP_VIEW_READER) {
-        reader_doc_render_page(&s_reader, s_reader_page, s_draw_fb,
-                               s_editor.filename, "[OFF]",
-                               pmic_get_battery_percentage(), pmic_is_charging());
+    if (sleep_view == APP_VIEW_FILE_LIST) {
+        render_sleep_splash_screen();
     } else {
-        editor_set_toast(&s_editor, "[OFF] BOOTボタンで復帰", esp_timer_get_time(), 60000000LL);
-        editor_render(&s_editor, s_draw_fb, esp_timer_get_time(),
-                      "BLE:OFF", pmic_get_battery_percentage(), pmic_is_charging());
+        reader_doc_render_page(&s_reader, s_reader_page, s_draw_fb,
+                               s_editor.filename, "[SLEEP]",
+                               pmic_get_battery_percentage(), pmic_is_charging());
     }
     epd_3in97_display_frame(s_draw_fb, false);
     vTaskDelay(pdMS_TO_TICKS(300));
@@ -1194,7 +1437,13 @@ void app_main(void)
     s_tx_fb = alloc_psram_fb();
     s_fb_mutex = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK((s_draw_fb && s_shared_fb && s_tx_fb && s_fb_mutex) ? ESP_OK : ESP_ERR_NO_MEM);
-    epd_gfx_set_rotation(EPD_ROT_LANDSCAPE_90);
+    deck_session_state_t saved_sess;
+    bool has_saved_sess = load_session_state(&saved_sess);
+    if (has_saved_sess && saved_sess.rotation <= EPD_ROT_PORTRAIT_180) {
+        epd_gfx_set_rotation((epd_rotation_t)saved_sess.rotation);
+    } else {
+        epd_gfx_set_rotation(EPD_ROT_LANDSCAPE_90);
+    }
 
     /* Hold Rotary UP on boot -> launch SoftAP Setup Portal (ESPresso convention) */
     if (gpio_get_level(GPIO_ROTARY_UP) == 0) {
@@ -1209,16 +1458,43 @@ void app_main(void)
     reader_doc_init(&s_reader);
 
     refresh_file_list();
-    bool opened = false;
-    for (size_t i = 0; i < s_file_count; i++) {
-        if (!s_files[i].is_dir) {
-            open_note_entry(&s_files[i], false);
-            opened = true;
-            break;
+    bool doc_loaded = false;
+    if (has_saved_sess && saved_sess.full_path[0] != '\0' && sd_storage_is_mounted()) {
+        char *buf = NULL;
+        size_t len = 0;
+        if (sd_storage_read_file(saved_sess.full_path, &buf, &len, DOC_BUF_MAX_CAPACITY - 4096) == ESP_OK && buf) {
+            doc_buf_load(&s_editor.doc, buf, len);
+            free(buf);
+            editor_set_file(&s_editor, saved_sess.filename, saved_sess.full_path);
+            doc_loaded = true;
+            for (size_t i = 0; i < s_file_count; i++) {
+                if (strcmp(s_files[i].name, saved_sess.filename) == 0) {
+                    s_file_cursor = (int)(i + 1);
+                    break;
+                }
+            }
+            ESP_LOGI(TAG, "Restored session doc '%s' (saved view=%u)",
+                     saved_sess.filename, (unsigned)saved_sess.view);
         }
     }
-    if (!opened) {
+    if (!doc_loaded) {
+        for (size_t i = 0; i < s_file_count; i++) {
+            if (!s_files[i].is_dir) {
+                open_note_entry(&s_files[i], true);
+                doc_loaded = true;
+                break;
+            }
+        }
+    }
+    if (!doc_loaded) {
         create_new_note();
+    }
+
+    /* Restore exact view: File List stays in File List; documents always resume in Reader view */
+    if (has_saved_sess && saved_sess.view == APP_VIEW_FILE_LIST) {
+        s_view = APP_VIEW_FILE_LIST;
+    } else if (doc_loaded) {
+        enter_reader_view(true);
     }
 
     xTaskCreatePinnedToCore(epd_render_task, "epd_render", 4096, NULL, 4, &s_epd_task_handle, 1);
