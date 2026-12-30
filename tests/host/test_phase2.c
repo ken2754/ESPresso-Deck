@@ -78,7 +78,37 @@ static void test_ble_hid_zmk_nkro_and_6kro(void)
     assert(col.evts[0].ascii == '"');
     assert(col.evts[1].ascii == '?');
 
-    printf("[PASS] BLE HID ZMK NKRO (15B/21B) + 6KRO + US layout\n");
+    /* 4. Composite ZMK Report Map (Keyboard ID=1, Consumer ID=2, Cirque Mouse ID=3) */
+    const uint8_t zmk_composite_map[] = {
+        /* Keyboard Collection (Report ID 1, NKRO) */
+        0x05, 0x01,       /* Usage Page (Generic Desktop) */
+        0x09, 0x06,       /* Usage (Keyboard) */
+        0xA1, 0x01,       /* Collection (Application) */
+        0x85, 0x01,       /*   Report ID (1) */
+        0x05, 0x07,       /*   Usage Page (Keyboard/Keypad) */
+        0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+        0x95, 0x01, 0x75, 0x08, 0x81, 0x03, /* Reserved byte */
+        0x19, 0x00, 0x29, 0x67, 0x75, 0x01, 0x95, 0x68, 0x81, 0x02, /* NKRO bitmap */
+        0xC0,             /* End Collection */
+        /* Consumer Control Collection (Report ID 2) */
+        0x05, 0x0C,       /* Usage Page (Consumer) */
+        0x09, 0x01,       /* Usage (Consumer Control) */
+        0xA1, 0x01,       /* Collection (Application) */
+        0x85, 0x02,       /*   Report ID (2) */
+        0x15, 0x00, 0x26, 0xFF, 0x0F, 0x19, 0x00, 0x2A, 0xFF, 0x0F, 0x75, 0x10, 0x95, 0x06, 0x81, 0x00,
+        0xC0,             /* End Collection */
+        /* Cirque Mouse / Pointing Collection (Report ID 3) */
+        0x05, 0x01,       /* Usage Page (Generic Desktop) */
+        0x09, 0x02,       /* Usage (Mouse) */
+        0xA1, 0x01,       /* Collection (Application) */
+        0x85, 0x03,       /*   Report ID (3) */
+        0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x75, 0x01, 0x95, 0x05, 0x81, 0x02,
+        0xC0, 0xC0,
+    };
+    uint32_t kbd_mask = ble_hid_parse_report_map_kbd_ids(zmk_composite_map, sizeof(zmk_composite_map));
+    assert(kbd_mask == (1UL << 1)); /* ONLY Report ID 1 is Keyboard; ID 2 (Consumer) & ID 3 (Mouse) excluded */
+
+    printf("[PASS] BLE HID ZMK NKRO (15B/21B) + 6KRO + US layout + Report Map IDs\n");
 }
 
 static void feed_string(jp_input_t *jp, const char *in, char *out, size_t cap)

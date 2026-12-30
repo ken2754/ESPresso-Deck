@@ -146,6 +146,12 @@ size_t ble_hid_kbd_parse_report(ble_hid_kbd_parser_t *p,
                                 ble_hid_key_cb_t cb,
                                 void *user_ctx);
 
+/**
+ * @brief Parse a USB/BLE HID Report Map descriptor and return a bitmask of Report IDs
+ *        (bits 1..31, or bit 0 if un-ID'd) belonging to Keyboard (Usage Page 0x01, Usage 0x06).
+ */
+uint32_t ble_hid_parse_report_map_kbd_ids(const uint8_t *map, size_t len);
+
 #ifndef DECK_HOST_TEST
 esp_err_t ble_hid_kbd_init(QueueHandle_t key_event_queue);
 esp_err_t ble_hid_kbd_start_scan(uint32_t duration_sec);

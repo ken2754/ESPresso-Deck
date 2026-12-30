@@ -22,7 +22,6 @@ idf_component_register(
     REQUIRES
         md4c
         bt
-        esp_hid
         esp_wifi
         esp_http_client
         esp_http_server
@@ -40,7 +39,6 @@ idf_component_register(
         log
         heap
         esp_psram
-        esp_pm
         esp_common
         esp_timer
         esp_partition

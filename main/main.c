@@ -9,7 +9,6 @@
 #include "driver/rtc_io.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
-#include "esp_pm.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -1153,18 +1152,6 @@ static void handle_button_event(const input_event_t *evt)
 void app_main(void)
 {
     ESP_LOGI(TAG, "=== ESPresso-Deck Phase 5 Boot ===");
-
-#if CONFIG_PM_ENABLE
-    esp_pm_config_t pm_cfg = {
-        .max_freq_mhz = 240,
-        .min_freq_mhz = 80,
-        .light_sleep_enable = false,
-    };
-    esp_err_t pm_err = esp_pm_configure(&pm_cfg);
-    if (pm_err != ESP_OK) {
-        ESP_LOGW(TAG, "DFS PM configure skipped: %s", esp_err_to_name(pm_err));
-    }
-#endif
 
     gpio_deep_sleep_hold_dis();
     rtc_gpio_hold_dis(GPIO_ROTARY_UP);
