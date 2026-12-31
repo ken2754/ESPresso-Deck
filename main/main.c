@@ -95,6 +95,7 @@ static TaskHandle_t s_epd_task_handle = NULL;
 static volatile bool s_frame_pending = false;
 static volatile bool s_frame_force_full = false;
 static volatile bool s_frame_allow_auto_full = true;
+static volatile bool s_suppress_auto_full = false;
 static volatile bool s_epd_task_stop = false;
 
 static editor_state_t s_editor;
@@ -231,7 +232,7 @@ static void submit_frame(bool force_full)
     if (xSemaphoreTake(s_fb_mutex, pdMS_TO_TICKS(200)) == pdTRUE) {
         memcpy(s_shared_fb, s_draw_fb, EPD_3IN97_FRAME_BUFFER_SIZE);
         s_frame_pending = true;
-        s_frame_allow_auto_full = (s_view != APP_VIEW_EDITOR);
+        s_frame_allow_auto_full = (!s_suppress_auto_full) && (s_view != APP_VIEW_EDITOR);
         if (force_full) s_frame_force_full = true;
         xSemaphoreGive(s_fb_mutex);
         if (s_epd_task_handle) {
@@ -1508,12 +1509,16 @@ static void run_sync_impl(void *arg)
         save_current_document(false);
     }
 
-    /* 2. On-demand Wi-Fi connect (single session for Drive and/or Calendar+Tasks) */
+    /* 2. On-demand Wi-Fi connect (single session for Drive and/or Calendar+Tasks).
+     * Suppress auto full refreshes during intermediate progress banners so only
+     * the single final full refresh runs at the end. */
+    s_suppress_auto_full = true;
     set_sync_banner("Connecting Wi-Fi...", 30000000LL);
     render_ui(false);
 
     esp_err_t werr = wifi_manager_connect(10000);
     if (werr != ESP_OK) {
+        s_suppress_auto_full = false;
         set_sync_banner("Wi-Fi connect failed (check Setup Portal)", 3500000LL);
         render_ui(false);
         return;
@@ -1642,6 +1647,7 @@ static void run_sync_impl(void *arg)
     } else {
         set_sync_banner(banner, 4000000LL);
     }
+    s_suppress_auto_full = false;
     render_ui(s_view != APP_VIEW_EDITOR);
 }
 
@@ -1733,10 +1739,12 @@ static void run_push_todos_impl(void *arg)
     /* Safety backup before removing pushed #TODO lines */
     save_history_backup(orig_all, orig_len);
 
+    s_suppress_auto_full = true;
     todo_push_status_notify("Connecting Wi-Fi...", 30000000LL);
     render_ui(false);
 
     if (wifi_manager_connect(10000) != ESP_OK) {
+        s_suppress_auto_full = false;
         free(orig_all);
         todo_push_status_notify("Wi-Fi connect failed (check Setup Portal)", 3500000LL);
         render_ui(false);
@@ -1809,6 +1817,7 @@ static void run_push_todos_impl(void *arg)
     }
 
     todo_push_status_notify(banner, 4000000LL);
+    s_suppress_auto_full = false;
     render_ui(s_view != APP_VIEW_EDITOR);
 }
 
