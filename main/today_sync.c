@@ -187,7 +187,7 @@ static int get_local_yyyymmdd(time_t t)
 
 void today_format_date_jp(time_t now, char *out, size_t out_cap)
 {
-    static const char *k_wday[7] = { "日", "月", "火", "水", "木", "金", "土" };
+    static const char *k_wday[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
     if (!out || out_cap == 0) return;
     struct tm ltm = {0};
     localtime_r(&now, &ltm);
@@ -577,9 +577,9 @@ char *today_build_markdown(const today_state_t *st, size_t *out_len)
     if (!md_sb_append(&sb, line)) { free(sb.buf); return NULL; }
 
     /* Tasks section FIRST (top of document for instant check-off on wake) */
-    if (!md_sb_append(&sb, "## タスク\n\n")) { free(sb.buf); return NULL; }
+    if (!md_sb_append(&sb, "## Tasks\n\n")) { free(sb.buf); return NULL; }
     if (!st || st->task_count == 0) {
-        if (!md_sb_append(&sb, "（本日のタスクはありません）\n")) { free(sb.buf); return NULL; }
+        if (!md_sb_append(&sb, "(No tasks for today)\n")) { free(sb.buf); return NULL; }
     } else {
         for (size_t i = 0; i < st->task_count; i++) {
             const today_task_item_t *t = &st->tasks[i];
@@ -588,30 +588,30 @@ char *today_build_markdown(const today_state_t *st, size_t *out_len)
             if (!md_sb_append(&sb, line)) { free(sb.buf); return NULL; }
         }
         if (st->has_overflow_tasks) {
-            if (!md_sb_append(&sb, "\n*（表示上限を超えるタスクがあります）*\n")) {
+            if (!md_sb_append(&sb, "\n*(More tasks exceed display limit)*\n")) {
                 free(sb.buf);
                 return NULL;
             }
         }
     }
 
-    if (!md_sb_append(&sb, "\n---\n\n## カレンダー\n\n")) { free(sb.buf); return NULL; }
+    if (!md_sb_append(&sb, "\n---\n\n## Calendar\n\n")) { free(sb.buf); return NULL; }
 
     /* Calendar section BELOW Tasks */
     if (!st || st->event_count == 0) {
-        if (!md_sb_append(&sb, "（本日の予定はありません）\n")) { free(sb.buf); return NULL; }
+        if (!md_sb_append(&sb, "(No events for today)\n")) { free(sb.buf); return NULL; }
     } else {
         for (size_t i = 0; i < st->event_count; i++) {
             const today_cal_event_t *ev = &st->events[i];
             if (ev->is_all_day) {
-                snprintf(line, sizeof(line), "- [終日] %.190s\n", ev->title);
+                snprintf(line, sizeof(line), "- [All-day] %.190s\n", ev->title);
             } else {
                 snprintf(line, sizeof(line), "- %.200s\n", ev->title);
             }
             if (!md_sb_append(&sb, line)) { free(sb.buf); return NULL; }
         }
         if (st->has_overflow_events) {
-            if (!md_sb_append(&sb, "- …（上限を超える予定を省略）\n")) { free(sb.buf); return NULL; }
+            if (!md_sb_append(&sb, "- ...(More events omitted)\n")) { free(sb.buf); return NULL; }
         }
     }
 
@@ -623,12 +623,12 @@ char *today_build_placeholder_markdown(size_t *out_len)
 {
     const char *msg =
         "# TODAY\n\n"
-        "Google Calendar / Tasks がまだ同期されていません。\n\n"
+        "Google Calendar / Tasks have not been synced yet.\n\n"
         "---\n\n"
-        "## 同期方法\n\n"
-        "- 本体ボタン: **BOOT 短押し** →「Calendar/Tasks 同期」\n"
-        "- キーボード: **Ctrl+G**\n\n"
-        "同期後はチェックボックス行をロータリー上下で選び、**ロータリー単押し**（キーボードは Enter / Space / x）で完了・未完了を切り替えられます。\n";
+        "## How to Sync\n\n"
+        "- Device button: **BOOT tap** -> Sync Calendar/Tasks\n"
+        "- Keyboard: **Ctrl+G**\n\n"
+        "After syncing, select a task line with rotary Up/Down and press **Rotary Push** (or Enter / Space / x) to toggle completion.\n";
     size_t n = strlen(msg);
     char *out = (char *)TODAY_MALLOC(n + 1);
     if (!out) return NULL;
@@ -1860,7 +1860,7 @@ bool today_sync_run(const char *target_task_list,
     if (out_summary) memset(out_summary, 0, sizeof(*out_summary));
 
     if (!google_auth_is_configured()) {
-        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "Google OAuth未設定");
+        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "Google OAuth not set");
         return false;
     }
 
@@ -1868,7 +1868,7 @@ bool today_sync_run(const char *target_task_list,
     if (!today_state_init(&prev_st) || !today_state_init(&fresh_st)) {
         today_state_free(&prev_st);
         today_state_free(&fresh_st);
-        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "メモリ不足");
+        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "Out of memory");
         return false;
     }
 
@@ -1882,11 +1882,11 @@ bool today_sync_run(const char *target_task_list,
         free(list_ids); free(list_titles); free(raw_needs); free(raw_done);
         today_state_free(&prev_st);
         today_state_free(&fresh_st);
-        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "PSRAM確保失敗");
+        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "PSRAM alloc failed");
         return false;
     }
 
-    if (progress_cb) progress_cb("タスクリスト取得中...", progress_ctx);
+    if (progress_cb) progress_cb("Fetching task lists...", progress_ctx);
     char api_err[64] = {0};
     int list_cnt = fetch_all_tasklists(list_ids, list_titles, 12, target_task_list, api_err, sizeof(api_err));
     if (list_cnt < 0) {
@@ -1895,7 +1895,7 @@ bool today_sync_run(const char *target_task_list,
         today_state_free(&fresh_st);
         if (out_summary) {
             snprintf(out_summary->error_msg, sizeof(out_summary->error_msg),
-                     "%s", api_err[0] ? api_err : "Tasks API接続エラー");
+                     "%s", api_err[0] ? api_err : "Tasks API error");
         }
         return false;
     }
@@ -1906,7 +1906,7 @@ bool today_sync_run(const char *target_task_list,
     size_t pending_total = today_state_pending_count(&prev_st);
     if (pending_total > 0 && progress_cb) {
         char msg[64];
-        snprintf(msg, sizeof(msg), "タスク変更を送信中 (%u件)...", (unsigned)pending_total);
+        snprintf(msg, sizeof(msg), "Pushing task updates (%u)...", (unsigned)pending_total);
         progress_cb(msg, progress_ctx);
     }
     for (size_t i = 0; i < prev_st.task_count; i++) {
@@ -1928,7 +1928,7 @@ bool today_sync_run(const char *target_task_list,
     fresh_st.last_sync_epoch = (int64_t)now;
 
     /* Step 2: Fetch latest Tasks & apply ESPresso GTD filter + sort */
-    if (progress_cb) progress_cb("Google Tasks 取得中...", progress_ctx);
+    if (progress_cb) progress_cb("Fetching Google Tasks...", progress_ctx);
     size_t needs_cnt = 0, done_cnt = 0;
     fetch_tasks_from_lists(list_ids, list_titles, list_cnt, today_yyyymmdd,
                            raw_needs, &needs_cnt, raw_done, &done_cnt);
@@ -1940,7 +1940,7 @@ bool today_sync_run(const char *target_task_list,
     }
 
     /* Step 3: Fetch today's Calendar events */
-    if (progress_cb) progress_cb("Google Calendar 取得中...", progress_ctx);
+    if (progress_cb) progress_cb("Fetching Google Calendar...", progress_ctx);
     fetch_today_calendar_events(target_cal_name, now, today_yyyymmdd, &fresh_st);
 
     /* Step 4: Write TODAY.md & today_state.json atomically */
@@ -1962,7 +1962,7 @@ bool today_sync_run(const char *target_task_list,
         out_summary->task_count = (int)fresh_st.task_count;
         out_summary->event_count = (int)fresh_st.event_count;
         if (!write_ok) {
-            snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "SD書き込み失敗");
+            snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "SD write failed");
         }
     }
 
@@ -2028,13 +2028,13 @@ bool today_push_todos_from_markdown(const char *utf8_src,
 
     if (!utf8_src || src_len == 0) return false;
     if (!google_auth_is_configured()) {
-        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "Google OAuth未設定");
+        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "Google OAuth not set");
         return false;
     }
 
     today_todo_entry_t *items = (today_todo_entry_t *)TODAY_CALLOC(TODAY_MAX_PUSH_TODOS, sizeof(today_todo_entry_t));
     if (!items) {
-        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "メモリ不足");
+        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "Out of memory");
         return false;
     }
 
@@ -2044,7 +2044,7 @@ bool today_push_todos_from_markdown(const char *utf8_src,
     if (out_summary) out_summary->found_count = (int)n;
     if (n == 0) {
         free(items);
-        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "#TODO に対象行がありません");
+        if (out_summary) snprintf(out_summary->error_msg, sizeof(out_summary->error_msg), "No #TODO items found");
         return false;
     }
 
@@ -2070,7 +2070,7 @@ bool today_push_todos_from_markdown(const char *utf8_src,
     for (size_t i = 0; i < n; i++) {
         if (progress_cb) {
             char msg[64];
-            snprintf(msg, sizeof(msg), "TODO送信中 (%u/%u)...", (unsigned)(i + 1), (unsigned)n);
+            snprintf(msg, sizeof(msg), "Sending #TODO (%u/%u)...", (unsigned)(i + 1), (unsigned)n);
             progress_cb(msg, progress_ctx);
         }
         char api_err[64] = {0};
@@ -2098,7 +2098,7 @@ bool today_push_todos_from_markdown(const char *utf8_src,
         out_summary->error_count = errs;
         if (pushed == 0 && errs > 0) {
             snprintf(out_summary->error_msg, sizeof(out_summary->error_msg),
-                     "%s", last_err[0] ? last_err : "Tasks API送信失敗");
+                     "%s", last_err[0] ? last_err : "Tasks API send failed");
         }
     }
 

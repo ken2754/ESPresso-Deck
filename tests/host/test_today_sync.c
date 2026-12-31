@@ -182,13 +182,13 @@ static void test_markdown_reader_toggle_and_persistence(void)
     char *md = today_build_markdown(&st, &md_len);
     assert(md != NULL && md_len > 200);
     assert(strstr(md, "# TODAY  2026-12-30 (水)") != NULL);
-    const char *p_tasks = strstr(md, "## タスク");
+    const char *p_tasks = strstr(md, "## Tasks");
     const char *p_hr    = strstr(md, "\n---\n");
-    const char *p_cal   = strstr(md, "## カレンダー");
+    const char *p_cal   = strstr(md, "## Calendar");
     assert(p_tasks != NULL && p_hr != NULL && p_cal != NULL);
     assert(p_tasks < p_hr && p_hr < p_cal); /* Tasks FIRST, then ---, then Calendar */
     assert(strstr(md, "- [09:00] 朝会") != NULL);
-    assert(strstr(md, "- [終日] 年末休み") != NULL);
+    assert(strstr(md, "- [All-day] 年末休み") != NULL);
 
     /* Lay out in Reader and verify global task index mapping across pages */
     epd_gfx_set_rotation(EPD_ROT_LANDSCAPE_90);

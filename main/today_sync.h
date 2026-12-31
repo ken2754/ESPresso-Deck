@@ -65,7 +65,7 @@ typedef struct {
     size_t event_cap;
 
     int64_t last_sync_epoch;
-    char date_str[32];                /* e.g. "2026-12-30 (水)" */
+    char date_str[32];                /* e.g. "2026-12-30 (Wed)" */
     bool has_overflow_tasks;
     bool has_overflow_events;
 } today_state_t;
@@ -151,7 +151,7 @@ size_t today_state_pending_count(const today_state_t *st);
 /* Load TODAY.md text (or placeholder if not yet synced) */
 char *today_load_markdown_or_placeholder(const char *doc_path, size_t *out_len);
 
-/* Format local date string "YYYY-MM-DD (曜)" */
+/* Format local date string "YYYY-MM-DD (Day)" */
 void today_format_date_jp(time_t now, char *out, size_t out_cap);
 
 #ifndef DECK_HOST_TEST

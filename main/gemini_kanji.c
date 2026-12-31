@@ -313,7 +313,7 @@ esp_err_t gemini_kanji_convert_text(const char *src,
 
     char api_key[128] = {0};
     if (get_gemini_api_key(api_key, sizeof(api_key)) != ESP_OK || api_key[0] == '\0') {
-        if (out_err && err_cap > 0) snprintf(out_err, err_cap, "Gemini APIキー未設定");
+        if (out_err && err_cap > 0) snprintf(out_err, err_cap, "Gemini API key not set");
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -375,7 +375,7 @@ esp_err_t gemini_kanji_convert_text(const char *src,
             ESP_LOGE(TAG, "Gemini HTTP failed: err=%s status=%d", esp_err_to_name(err), status);
             if (out_err && err_cap > 0) {
                 if (status > 0) snprintf(out_err, err_cap, "Gemini HTTP %d", status);
-                else snprintf(out_err, err_cap, "Gemini通信エラー");
+                else snprintf(out_err, err_cap, "Gemini network error");
             }
             free(raw_resp);
             free(res_buf);
@@ -387,7 +387,7 @@ esp_err_t gemini_kanji_convert_text(const char *src,
         err = gemini_kanji_extract_response_text(raw_resp, &piece, &piece_len);
         free(raw_resp);
         if (err != ESP_OK || !piece) {
-            if (out_err && err_cap > 0) snprintf(out_err, err_cap, "Gemini応答解析失敗");
+            if (out_err && err_cap > 0) snprintf(out_err, err_cap, "Gemini parse error");
             free(piece);
             free(res_buf);
             return ESP_ERR_INVALID_RESPONSE;

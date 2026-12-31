@@ -538,14 +538,14 @@ editor_action_t editor_handle_key(editor_state_t *ed,
             case 'c':
                 flush_preedit_to_doc(ed, false);
                 if (copy_selection_to_clipboard(ed)) {
-                    queue_deferred_toast(ed, "コピーしました");
+                    queue_deferred_toast(ed, "Copied");
                     if (out_needs_redraw) *out_needs_redraw = true;
                 }
                 return EDITOR_ACTION_NONE;
             case 'x':
                 flush_preedit_to_doc(ed, false);
                 if (copy_selection_to_clipboard(ed) && delete_active_selection(ed)) {
-                    queue_deferred_toast(ed, "カットしました");
+                    queue_deferred_toast(ed, "Cut");
                     if (out_needs_redraw) *out_needs_redraw = true;
                 }
                 return EDITOR_ACTION_NONE;
@@ -555,7 +555,7 @@ editor_action_t editor_handle_key(editor_state_t *ed,
                     delete_active_selection(ed);
                     if (doc_buf_insert(&ed->doc, ed->clipboard, ed->clipboard_len)) {
                         ed->preferred_x = -1;
-                        queue_deferred_toast(ed, "貼り付けました");
+                        queue_deferred_toast(ed, "Pasted");
                         if (out_needs_redraw) *out_needs_redraw = true;
                     }
                 }
@@ -789,7 +789,7 @@ static void render_status_bar(const editor_state_t *ed,
     int fpx = (ed->font_size_idx >= 0 && ed->font_size_idx < 3) ? k_font_px[ed->font_size_idx] : 24;
     char rbuf[72];
     if (w >= 640) {
-        snprintf(rbuf, sizeof(rbuf), "^F:検索 ^K:変換 ^G:同期  %dpx", fpx);
+        snprintf(rbuf, sizeof(rbuf), "^F:Find ^K:Conv ^G:Sync  %dpx", fpx);
     } else {
         snprintf(rbuf, sizeof(rbuf), "%dpx", fpx);
     }
@@ -806,13 +806,13 @@ static void render_status_bar(const editor_state_t *ed,
     } else if (editor_get_selection_range(ed, &sel_s, &sel_e)) {
         size_t line = 1, col = 1;
         doc_buf_cursor_line_col(&ed->doc, &line, &col);
-        snprintf(info, sizeof(info), "選択:%uB  L%u:C%u",
+        snprintf(info, sizeof(info), "Sel:%uB  L%u:C%u",
                  (unsigned)(sel_e - sel_s), (unsigned)line, (unsigned)col);
     } else {
         size_t line = 1, col = 1;
         doc_buf_cursor_line_col(&ed->doc, &line, &col);
         size_t chars = doc_buf_utf8_char_count(&ed->doc);
-        snprintf(info, sizeof(info), "L%u:C%u (%u字)",
+        snprintf(info, sizeof(info), "L%u:C%u (%uch)",
                  (unsigned)line, (unsigned)col, (unsigned)chars);
     }
     int avail_w = right_edge - left_x;

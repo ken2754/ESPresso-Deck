@@ -769,7 +769,7 @@ static void global_search_rec(const char *abs_dir,
                 build_search_snippet(fbuf, flen, hit->byte_offset,
                                      hit->snippet, sizeof(hit->snippet));
             } else {
-                snprintf(hit->snippet, sizeof(hit->snippet), "%s", "(ファイル名一致)");
+                snprintf(hit->snippet, sizeof(hit->snippet), "%s", "(filename match)");
             }
         }
         free(fbuf);

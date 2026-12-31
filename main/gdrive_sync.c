@@ -732,7 +732,7 @@ static esp_err_t resolve_root_folder(const char *spec,
         /* Clear error if falling back to name search (only when not a URL) */
         if (strstr(spec ? spec : "", "/folders/") != NULL) {
             if (out_err && err_cap > 0 && out_err[0] == '\0') {
-                snprintf(out_err, err_cap, "指定フォルダIDが見つかりません");
+                snprintf(out_err, err_cap, "Folder ID not found");
             }
             return ESP_ERR_NOT_FOUND;
         }
@@ -1170,16 +1170,16 @@ esp_err_t gdrive_sync_run(const char *active_rel_path,
     if (out_err && err_cap > 0) out_err[0] = '\0';
 
     if (!sd_storage_is_mounted()) {
-        if (out_err && err_cap > 0) snprintf(out_err, err_cap, "SD未マウント");
+        if (out_err && err_cap > 0) snprintf(out_err, err_cap, "SD not mounted");
         return ESP_ERR_INVALID_STATE;
     }
     if (!has_google_token_json()) {
-        if (out_err && err_cap > 0) snprintf(out_err, err_cap, "Google OAuth未設定");
+        if (out_err && err_cap > 0) snprintf(out_err, err_cap, "Google OAuth not set");
         return ESP_ERR_INVALID_STATE;
     }
 
     /* 1. Resolve target Drive folder */
-    emit_progress(progress_cb, cb_ctx, "Drive: フォルダ確認中...");
+    emit_progress(progress_cb, cb_ctx, "Drive: Checking folder...");
     char folder_spec[128] = {0};
     get_gdrive_folder(folder_spec, sizeof(folder_spec));
 
@@ -1223,10 +1223,10 @@ esp_err_t gdrive_sync_run(const char *active_rel_path,
     }
 
     /* 3. Scan local SD & remote Drive */
-    emit_progress(progress_cb, cb_ctx, "Drive: ローカル走査中...");
+    emit_progress(progress_cb, cb_ctx, "Drive: Scanning local...");
     scan_local_dir(&ctx, SD_NOTES_DIR, "", 0);
 
-    emit_progress(progress_cb, cb_ctx, "Drive: リモート一覧取得中...");
+    emit_progress(progress_cb, cb_ctx, "Drive: Listing remote...");
     err = scan_remote_folder(&ctx, ctx.root_folder_id, "", 0, out_err, err_cap);
     if (err != ESP_OK) {
         gdrive_state_free(&prev_state);
@@ -1278,7 +1278,7 @@ esp_err_t gdrive_sync_run(const char *active_rel_path,
                 break;
 
             case GDRIVE_ACT_UPLOAD_NEW: {
-                snprintf(step_msg, sizeof(step_msg), "Drive ↑新規 (%u/%u)", (unsigned)(i + 1), (unsigned)total_paths);
+                snprintf(step_msg, sizeof(step_msg), "Drive ↑New (%u/%u)", (unsigned)(i + 1), (unsigned)total_paths);
                 emit_progress(progress_cb, cb_ctx, step_msg);
                 char *buf = NULL;
                 size_t len = 0;
@@ -1300,7 +1300,7 @@ esp_err_t gdrive_sync_run(const char *active_rel_path,
             }
 
             case GDRIVE_ACT_UPLOAD_UPDATE: {
-                snprintf(step_msg, sizeof(step_msg), "Drive ↑更新 (%u/%u)", (unsigned)(i + 1), (unsigned)total_paths);
+                snprintf(step_msg, sizeof(step_msg), "Drive ↑Upd (%u/%u)", (unsigned)(i + 1), (unsigned)total_paths);
                 emit_progress(progress_cb, cb_ctx, step_msg);
                 char *buf = NULL;
                 size_t len = 0;
@@ -1323,7 +1323,7 @@ esp_err_t gdrive_sync_run(const char *active_rel_path,
 
             case GDRIVE_ACT_DOWNLOAD_NEW:
             case GDRIVE_ACT_DOWNLOAD_UPDATE: {
-                snprintf(step_msg, sizeof(step_msg), "Drive ↓取得 (%u/%u)", (unsigned)(i + 1), (unsigned)total_paths);
+                snprintf(step_msg, sizeof(step_msg), "Drive ↓Get (%u/%u)", (unsigned)(i + 1), (unsigned)total_paths);
                 emit_progress(progress_cb, cb_ctx, step_msg);
                 if (download_remote_file(rf, item_err, sizeof(item_err)) == ESP_OK) {
                     gdrive_state_entry_t ne;
@@ -1369,7 +1369,7 @@ esp_err_t gdrive_sync_run(const char *active_rel_path,
             }
 
             case GDRIVE_ACT_TRASH_REMOTE: {
-                snprintf(step_msg, sizeof(step_msg), "Drive ゴミ箱移動 (%u/%u)", (unsigned)(i + 1), (unsigned)total_paths);
+                snprintf(step_msg, sizeof(step_msg), "Drive Trash (%u/%u)", (unsigned)(i + 1), (unsigned)total_paths);
                 emit_progress(progress_cb, cb_ctx, step_msg);
                 if (trash_remote_file(rf->id, item_err, sizeof(item_err)) == ESP_OK) {
                     stats.trashed_remote++;
@@ -1382,7 +1382,7 @@ esp_err_t gdrive_sync_run(const char *active_rel_path,
             }
 
             case GDRIVE_ACT_CONFLICT: {
-                snprintf(step_msg, sizeof(step_msg), "Drive 競合退避 (%u/%u)", (unsigned)(i + 1), (unsigned)total_paths);
+                snprintf(step_msg, sizeof(step_msg), "Drive Conflict (%u/%u)", (unsigned)(i + 1), (unsigned)total_paths);
                 emit_progress(progress_cb, cb_ctx, step_msg);
 
                 char ts[24];
@@ -1440,13 +1440,13 @@ esp_err_t gdrive_sync_run(const char *active_rel_path,
 
     if (stats.conflicts > 0) {
         snprintf(stats.summary, sizeof(stats.summary),
-                 "同期完了: ↑%d ↓%d 競合%d", stats.uploaded, stats.downloaded, stats.conflicts);
+                 "Sync OK: ↑%d ↓%d Conf:%d", stats.uploaded, stats.downloaded, stats.conflicts);
     } else if (stats.errors > 0) {
         snprintf(stats.summary, sizeof(stats.summary),
-                 "同期一部失敗: ↑%d ↓%d 失敗%d", stats.uploaded, stats.downloaded, stats.errors);
+                 "Sync partial: ↑%d ↓%d Err:%d", stats.uploaded, stats.downloaded, stats.errors);
     } else {
         snprintf(stats.summary, sizeof(stats.summary),
-                 "同期完了: ↑%d ↓%d 削除%d", stats.uploaded, stats.downloaded,
+                 "Sync OK: ↑%d ↓%d Del:%d", stats.uploaded, stats.downloaded,
                  stats.deleted_local + stats.trashed_remote);
     }
 

@@ -1170,21 +1170,21 @@ static void render_reader_status_bar(const reader_doc_t *rd,
     char linfo[128];
     if (task_focused) {
         if (w >= 640) {
-            snprintf(linfo, sizeof(linfo), "%dpx  押:チェック切替  上下:移動  BOOT短:メニュー", fpx);
+            snprintf(linfo, sizeof(linfo), "%dpx  Push:Toggle  U/D:Move  BOOT:Menu", fpx);
         } else {
-            snprintf(linfo, sizeof(linfo), "%dpx  押:切替 BOOT短:メニュー", fpx);
+            snprintf(linfo, sizeof(linfo), "%dpx  Push:Toggle BOOT:Menu", fpx);
         }
     } else if (kbd_connected) {
         if (w >= 640) {
-            snprintf(linfo, sizeof(linfo), "%dpx  /:検索 e:編集 m:MD/TXT ^G:同期", fpx);
+            snprintf(linfo, sizeof(linfo), "%dpx  /:Find e:Edit m:MD/TXT ^G:Sync", fpx);
         } else {
-            snprintf(linfo, sizeof(linfo), "%dpx  /:検索 e:編集", fpx);
+            snprintf(linfo, sizeof(linfo), "%dpx  /:Find e:Edit", fpx);
         }
     } else {
         if (w >= 640) {
-            snprintf(linfo, sizeof(linfo), "%dpx  押:一覧  BOOT短:メニュー", fpx);
+            snprintf(linfo, sizeof(linfo), "%dpx  Push:Notes  BOOT:Menu", fpx);
         } else {
-            snprintf(linfo, sizeof(linfo), "%dpx  BOOT短:メニュー", fpx);
+            snprintf(linfo, sizeof(linfo), "%dpx  BOOT:Menu", fpx);
         }
     }
     int left_x = 8 + pw + 8;

@@ -152,7 +152,7 @@ static size_t s_kanji_rollback_len = 0;
 static size_t s_kanji_rollback_cursor = 0;
 
 /* Transient status banner (used across Editor/Reader/File List for Drive sync & file ops) */
-static char s_banner_title[48] = "Google Drive 双方向同期";
+static char s_banner_title[48] = "Google Drive Sync";
 static char s_sync_banner[96] = {0};
 static int64_t s_sync_banner_until_us = 0;
 
@@ -257,7 +257,7 @@ static bool save_current_document(bool show_toast)
 {
     if (!sd_storage_is_mounted()) {
         if (show_toast) {
-            editor_set_toast(&s_editor, "SD未マウント: 保存失敗", esp_timer_get_time(), 2500000LL);
+            editor_set_toast(&s_editor, "SD not mounted: save failed", esp_timer_get_time(), 2500000LL);
         }
         return false;
     }
@@ -273,12 +273,12 @@ static bool save_current_document(bool show_toast)
         doc_buf_mark_clean(&s_editor.doc);
         ESP_LOGI(TAG, "Saved %s (%u bytes)", s_editor.full_path, (unsigned)len);
         if (show_toast) {
-            editor_set_toast(&s_editor, "保存しました", esp_timer_get_time(), 1800000LL);
+            editor_set_toast(&s_editor, "Saved", esp_timer_get_time(), 1800000LL);
         }
         return true;
     }
     if (show_toast) {
-        editor_set_toast(&s_editor, "保存エラー", esp_timer_get_time(), 2500000LL);
+        editor_set_toast(&s_editor, "Save Error", esp_timer_get_time(), 2500000LL);
     }
     return false;
 }
@@ -466,7 +466,7 @@ static bool toggle_focused_reader_checkbox(void)
             if (prev_cur <= len) doc_buf_move_to(&s_editor.doc, prev_cur);
             reader_doc_set_task_checked(&s_reader, line_idx, now_checked);
             if (!save_current_document(false)) {
-                show_banner("保存エラー", "SDカードへ書き込めませんでした", 2500000LL);
+                show_banner("Save Error", "Failed to write to SD card", 2500000LL);
             } else if (s_is_today_doc && global_task_idx >= 0) {
                 if (today_state_toggle_task(&s_today_state, (size_t)global_task_idx, now_checked)) {
                     today_state_save_file(TODAY_STATE_PATH, &s_today_state);
@@ -510,7 +510,7 @@ static int file_list_today_row(void)
 
 static int file_list_parent_row(void)
 {
-    if (s_in_trash_view) return 0; /* [..] ノート一覧へ戻る */
+    if (s_in_trash_view) return 0; /* [..] Back to Notes */
     if (s_current_rel_dir[0] == '\0') return -1;
     return has_kbd() ? 1 : 0;
 }
@@ -593,7 +593,7 @@ static void create_new_note(void)
 
     doc_buf_clear(&s_editor.doc);
     editor_set_file(&s_editor, fname, full);
-    editor_set_toast(&s_editor, "新規ノート作成", esp_timer_get_time(), 2000000LL);
+    editor_set_toast(&s_editor, "New Note", esp_timer_get_time(), 2000000LL);
     s_view = APP_VIEW_EDITOR;
 }
 
@@ -646,7 +646,7 @@ static void open_note_entry(const sd_file_entry_t *ent, bool open_in_reader)
             s_view = APP_VIEW_EDITOR;
         }
     } else {
-        show_banner("読込エラー", "ファイルの読み込みに失敗しました", 2500000LL);
+        show_banner("Read Error", "Failed to read file", 2500000LL);
     }
 }
 
@@ -681,7 +681,7 @@ static void navigate_into_dir(const char *dir_name)
 {
     if (s_in_trash_view || !dir_name || dir_name[0] == '\0') return;
     if (sd_storage_path_depth(s_current_rel_dir) >= SD_MAX_DIR_DEPTH) {
-        show_banner("フォルダ制限", "移動できるのは最大4階層までです", 2500000LL);
+        show_banner("Folder Limit", "Max folder depth is 4", 2500000LL);
         return;
     }
     char next_rel[384];
@@ -689,7 +689,7 @@ static void navigate_into_dir(const char *dir_name)
                 ? snprintf(next_rel, sizeof(next_rel), "%s/%s", s_current_rel_dir, dir_name)
                 : snprintf(next_rel, sizeof(next_rel), "%s", dir_name);
     if (n <= 0 || (size_t)n >= sizeof(s_current_rel_dir)) {
-        show_banner("フォルダ制限", "パスが長すぎます", 2500000LL);
+        show_banner("Folder Limit", "Path is too long", 2500000LL);
         return;
     }
     memcpy(s_current_rel_dir, next_rel, (size_t)n + 1);
@@ -754,9 +754,9 @@ static void render_name_input_modal(void)
     epd_gfx_rounded_rect(s_draw_fb, bx, by, box_w, box_h, 8, EPD_GFX_BLACK);
     epd_gfx_rounded_rect(s_draw_fb, bx + 1, by + 1, box_w - 2, box_h - 2, 7, EPD_GFX_BLACK);
 
-    const char *title = "新規フォルダ作成 (英数/-/_)";
-    if (s_name_op == NAME_OP_RENAME_FILE) title = "文書名変更 (英数/-/_/.)";
-    else if (s_name_op == NAME_OP_RENAME_DIR) title = "フォルダ名変更 (英数/-/_)";
+    const char *title = "New Folder (ASCII/-/_)";
+    if (s_name_op == NAME_OP_RENAME_FILE) title = "Rename File (ASCII/-/_/.)";
+    else if (s_name_op == NAME_OP_RENAME_DIR) title = "Rename Folder (ASCII/-/_)";
     epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + 14, box_w - 32, title, f20b, EPD_GFX_BLACK);
 
     int fx = bx + 16;
@@ -771,7 +771,7 @@ static void render_name_input_modal(void)
     epd_gfx_draw_text_truncated(s_draw_fb, fx + 8, fy + 5, fw - 16, disp, f20, EPD_GFX_BLACK);
 
     epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + 100, box_w - 32,
-                                "[Enter] 確定   [BS] 1文字削除   [Esc] キャンセル", f16, EPD_GFX_BLACK);
+                                "[Enter] Confirm   [BS] Delete   [Esc] Cancel", f16, EPD_GFX_BLACK);
 }
 
 static void render_move_folder_modal(void)
@@ -796,7 +796,7 @@ static void render_move_folder_modal(void)
     epd_gfx_rounded_rect(s_draw_fb, bx + 1, by + 1, box_w - 2, box_h - 2, 7, EPD_GFX_BLACK);
 
     char hdr[192];
-    snprintf(hdr, sizeof(hdr), "移動先選択: %s", s_move_file_name);
+    snprintf(hdr, sizeof(hdr), "Move to Folder: %s", s_move_file_name);
     epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + 12, box_w - 32, hdr, f20b, EPD_GFX_BLACK);
     epd_gfx_hline(s_draw_fb, bx + 12, by + 44, box_w - 24, EPD_GFX_BLACK);
 
@@ -812,9 +812,9 @@ static void render_move_folder_modal(void)
         char dlabel[224];
         bool is_cur = (strcmp(s_move_dirs[i], s_current_rel_dir) == 0);
         if (s_move_dirs[i][0] == '\0') {
-            snprintf(dlabel, sizeof(dlabel), "/ (ルート)%s", is_cur ? " [現在]" : "");
+            snprintf(dlabel, sizeof(dlabel), "/ (Root)%s", is_cur ? " [Current]" : "");
         } else {
-            snprintf(dlabel, sizeof(dlabel), "/%s%s", s_move_dirs[i], is_cur ? " [現在]" : "");
+            snprintf(dlabel, sizeof(dlabel), "/%s%s", s_move_dirs[i], is_cur ? " [Current]" : "");
         }
         epd_gfx_draw_text_truncated(s_draw_fb, bx + 22, list_y + 2, box_w - 44, dlabel, f20,
                                     sel ? EPD_GFX_WHITE : EPD_GFX_BLACK);
@@ -822,7 +822,7 @@ static void render_move_folder_modal(void)
     }
 
     epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + box_h - 28, box_w - 32,
-                                "上下:選択   押/Enter:移動   BOOT/Esc:取消", f16, EPD_GFX_BLACK);
+                                "U/D:Select   Push/Enter:Move   BOOT/Esc:Cancel", f16, EPD_GFX_BLACK);
 }
 
 static void render_submenu_modal(void)
@@ -847,9 +847,9 @@ static void render_submenu_modal(void)
     epd_gfx_rounded_rect(s_draw_fb, bx, by, box_w, box_h, 8, EPD_GFX_BLACK);
     epd_gfx_rounded_rect(s_draw_fb, bx + 1, by + 1, box_w - 2, box_h - 2, 7, EPD_GFX_BLACK);
 
-    const char *title = s_in_trash_view ? "サブメニュー (ゴミ箱)" : "サブメニュー (ノート一覧)";
-    if (s_view == APP_VIEW_READER) title = "サブメニュー (リーダー)";
-    else if (s_view == APP_VIEW_EDITOR) title = "サブメニュー (エディタ)";
+    const char *title = s_in_trash_view ? "Menu (Trash)" : "Menu (Notes)";
+    if (s_view == APP_VIEW_READER) title = "Menu (Reader)";
+    else if (s_view == APP_VIEW_EDITOR) title = "Menu (Editor)";
     epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + 10, box_w - 32, title, f20b, EPD_GFX_BLACK);
     epd_gfx_hline(s_draw_fb, bx + 12, by + 42, box_w - 24, EPD_GFX_BLACK);
 
@@ -869,7 +869,7 @@ static void render_submenu_modal(void)
     }
 
     epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + box_h - 26, box_w - 32,
-                                "上下:選択   押/Enter:実行   BOOT/Esc:閉じる", f16, EPD_GFX_BLACK);
+                                "U/D:Select   Push/Enter:Run   BOOT/Esc:Close", f16, EPD_GFX_BLACK);
 }
 
 static void render_delete_confirm_modal(void)
@@ -890,13 +890,13 @@ static void render_delete_confirm_modal(void)
     epd_gfx_rounded_rect(s_draw_fb, bx, by, box_w, box_h, 8, EPD_GFX_BLACK);
     epd_gfx_rounded_rect(s_draw_fb, bx + 1, by + 1, box_w - 2, box_h - 2, 7, EPD_GFX_BLACK);
 
-    const char *title = s_del_is_file ? "ゴミ箱へ移動の確認" : "空フォルダ削除の確認";
+    const char *title = s_del_is_file ? "Confirm Move to Trash" : "Confirm Delete Folder";
     epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + 12, box_w - 32, title, f20b, EPD_GFX_BLACK);
     char msg[224];
     if (s_del_is_file) {
-        snprintf(msg, sizeof(msg), "'%s' をゴミ箱へ移動しますか？", s_del_target_name);
+        snprintf(msg, sizeof(msg), "Move '%s' to Trash?", s_del_target_name);
     } else {
-        snprintf(msg, sizeof(msg), "'%s' を削除しますか？", s_del_target_name);
+        snprintf(msg, sizeof(msg), "Delete empty folder '%s'?", s_del_target_name);
     }
     epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + 46, box_w - 32, msg, f20, EPD_GFX_BLACK);
 
@@ -912,12 +912,12 @@ static void render_delete_confirm_modal(void)
     } else {
         epd_gfx_rounded_rect(s_draw_fb, bx0, btn_y, btn_w, btn_h, 4, EPD_GFX_BLACK);
     }
-    int cw = epd_gfx_measure_text(f20, "キャンセル");
-    epd_gfx_draw_text(s_draw_fb, bx0 + (btn_w - cw) / 2, btn_y + 2, "キャンセル", f20,
+    int cw = epd_gfx_measure_text(f20, "Cancel");
+    epd_gfx_draw_text(s_draw_fb, bx0 + (btn_w - cw) / 2, btn_y + 2, "Cancel", f20,
                       !s_del_confirm_yes ? EPD_GFX_WHITE : EPD_GFX_BLACK);
 
     /* Button 1: Confirm */
-    const char *yes_lbl = s_del_is_file ? "ゴミ箱へ" : "削除を実行";
+    const char *yes_lbl = s_del_is_file ? "Move to Trash" : "Delete";
     if (s_del_confirm_yes) {
         epd_gfx_fill_rounded_rect(s_draw_fb, bx1, btn_y, btn_w, btn_h, 4, EPD_GFX_BLACK);
     } else {
@@ -928,7 +928,7 @@ static void render_delete_confirm_modal(void)
                       s_del_confirm_yes ? EPD_GFX_WHITE : EPD_GFX_BLACK);
 
     epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + box_h - 26, box_w - 32,
-                                "上下/左右:切替   押/Enter:決定   BOOT/Esc:取消", f16, EPD_GFX_BLACK);
+                                "Arrows:Switch   Push/Enter:OK   BOOT/Esc:Cancel", f16, EPD_GFX_BLACK);
 }
 
 static void render_search_input_modal(void)
@@ -949,7 +949,7 @@ static void render_search_input_modal(void)
     epd_gfx_rounded_rect(s_draw_fb, bx, by, box_w, box_h, 8, EPD_GFX_BLACK);
     epd_gfx_rounded_rect(s_draw_fb, bx + 1, by + 1, box_w - 2, box_h - 2, 7, EPD_GFX_BLACK);
 
-    const char *title = s_search_is_global ? "全ノート検索" : "ドキュメント内検索";
+    const char *title = s_search_is_global ? "Search All Notes" : "Find in Document";
     epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + 12, box_w - 96, title, f20b, EPD_GFX_BLACK);
 
     /* Mode pill on top right of search modal */
@@ -968,7 +968,7 @@ static void render_search_input_modal(void)
     const char *pre = jp_input_preedit(&s_search_jp);
     char disp[160];
     if (s_search_input_len == 0 && pre[0] == '\0' && s_last_search_query[0] != '\0') {
-        snprintf(disp, sizeof(disp), "(前回: %s)", s_last_search_query);
+        snprintf(disp, sizeof(disp), "(Last: %s)", s_last_search_query);
         epd_gfx_draw_text_truncated(s_draw_fb, fx + 8, fy + 5, fw - 16, disp, f20, EPD_GFX_BLACK);
     } else {
         snprintf(disp, sizeof(disp), "%s%s_", s_search_input_buf, pre);
@@ -976,7 +976,7 @@ static void render_search_input_modal(void)
     }
 
     epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + 102, box_w - 32,
-                                "[Enter] 検索  [LANG1/2/^Spc] かな切替  [Esc] 取消", f16, EPD_GFX_BLACK);
+                                "[Enter] Find  [LANG1/2/^Spc] IME  [Esc] Cancel", f16, EPD_GFX_BLACK);
 }
 
 static void render_search_results_modal(void)
@@ -1002,7 +1002,7 @@ static void render_search_results_modal(void)
     epd_gfx_rounded_rect(s_draw_fb, bx + 1, by + 1, box_w - 2, box_h - 2, 7, EPD_GFX_BLACK);
 
     char hdr[160];
-    snprintf(hdr, sizeof(hdr), "検索結果: %s (%u件)",
+    snprintf(hdr, sizeof(hdr), "Results: %s (%u)",
              s_last_search_query, (unsigned)s_search_hit_count);
     epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + 10, box_w - 32, hdr, f20b, EPD_GFX_BLACK);
     epd_gfx_hline(s_draw_fb, bx + 12, by + 42, box_w - 24, EPD_GFX_BLACK);
@@ -1025,7 +1025,7 @@ static void render_search_results_modal(void)
     }
 
     epd_gfx_draw_text_truncated(s_draw_fb, bx + 16, by + box_h - 26, box_w - 32,
-                                "上下:選択  押/Enter:開く  r:リーダー  BOOT/Esc:閉じる", f16, EPD_GFX_BLACK);
+                                "U/D:Select  Push/Enter:Open  r:Read  BOOT/Esc:Close", f16, EPD_GFX_BLACK);
 }
 
 static void format_entry_mtime(time_t mtime, bool compact, char *out, size_t cap)
@@ -1066,11 +1066,11 @@ static void render_file_list_view(const char *ble_status, int bat_pct, bool is_c
     if (hdr_font) {
         char title[224];
         if (s_in_trash_view) {
-            snprintf(title, sizeof(title), "%s", compact ? "ゴミ箱" : "ゴミ箱 (SD>90%で自動削除)");
+            snprintf(title, sizeof(title), "%s", compact ? "Trash" : "Trash (auto-purge >90% SD)");
         } else if (s_current_rel_dir[0] != '\0') {
             snprintf(title, sizeof(title), "/%s", s_current_rel_dir);
         } else {
-            snprintf(title, sizeof(title), "%s", compact ? "ノート一覧" : "ESPresso-Deck  ノート一覧");
+            snprintf(title, sizeof(title), "%s", compact ? "Notes" : "ESPresso-Deck  Notes");
         }
         int ty = (header_h - hdr_font->line_height) / 2;
         if (ty < 2) ty = 2;
@@ -1097,10 +1097,10 @@ static void render_file_list_view(const char *ble_status, int bat_pct, bool is_c
 
         if (total_items == 0) {
             epd_gfx_draw_text_truncated(s_draw_fb, 18, y + 16, w - 36,
-                                        "ドキュメントがありません", f20, EPD_GFX_BLACK);
+                                        "No documents found", f20, EPD_GFX_BLACK);
             if (f16) {
                 epd_gfx_draw_text_truncated(s_draw_fb, 18, y + 54, w - 36,
-                                            "BOOT短押しで同期・BLEスキャン・設定ポータルを開けます",
+                                            "Press BOOT for Sync, BLE Scan, or Setup Portal",
                                             f16, EPD_GFX_BLACK);
             }
         } else {
@@ -1116,7 +1116,7 @@ static void render_file_list_view(const char *ble_status, int bat_pct, bool is_c
 
                 if (i == new_row) {
                     epd_gfx_draw_text_truncated(s_draw_fb, 18, y + 3, w - 36,
-                                                "[+] 新規ノート作成", f20, fg);
+                                                "[+] New Note", f20, fg);
                 } else if (i == today_row) {
                     int name_max_w = w - 36;
                     if (f16) {
@@ -1129,7 +1129,7 @@ static void render_file_list_view(const char *ble_status, int bat_pct, bool is_c
                             if (pend > 0) snprintf(ts, sizeof(ts), "*%s", raw_ts);
                             else snprintf(ts, sizeof(ts), "%s", raw_ts);
                         } else {
-                            snprintf(ts, sizeof(ts), "未同期");
+                            snprintf(ts, sizeof(ts), "Not synced");
                         }
                         int tsw = epd_gfx_measure_text(f16, ts);
                         int ts_x = w - 18 - tsw;
@@ -1143,7 +1143,7 @@ static void render_file_list_view(const char *ble_status, int bat_pct, bool is_c
                     }
                 } else if (i == parent_row) {
                     epd_gfx_draw_text_truncated(s_draw_fb, 18, y + 3, w - 36,
-                                                s_in_trash_view ? "[..] ノート一覧へ戻る" : "[..] 上のフォルダへ",
+                                                s_in_trash_view ? "[..] Back to Notes" : "[..] Parent Folder",
                                                 f20, fg);
                 } else {
                     const sd_file_entry_t *e = &s_files[i - pfx];
@@ -1169,7 +1169,7 @@ static void render_file_list_view(const char *ble_status, int bat_pct, bool is_c
             }
             if (s_in_trash_view && s_file_count == 0 && f16) {
                 epd_gfx_draw_text_truncated(s_draw_fb, 18, y + 12, w - 36,
-                                            "ゴミ箱は空です", f16, EPD_GFX_BLACK);
+                                            "Trash is empty", f16, EPD_GFX_BLACK);
             }
         }
     }
@@ -1182,16 +1182,16 @@ static void render_file_list_view(const char *ble_status, int bat_pct, bool is_c
         const char *hints;
         if (s_in_trash_view) {
             hints = compact
-                ? "押:閲覧 BOOT短:メニュー(復元)"
-                : "上下:選択  押/Enter:閲覧  BOOT短:メニュー(復元/閉じる)  BOOT長:再描画";
+                ? "Push:Read BOOT:Menu(Restore)"
+                : "U/D:Sel  Push/Enter:Read  BOOT:Menu  Hold:Refresh";
         } else if (kbd_on) {
             hints = compact
-                ? "Ret:開 r:読 /:検索 n:名 m:移 f:+D"
-                : "Enter:開 r:読 /:検索 n:改名 m:移動 f:新Dir g:同期 BOOT短:メニュー";
+                ? "Ret:Open r:Read /:Find n:Ren m:Mov f:+D"
+                : "Enter:Open r:Read /:Find n:Ren m:Mov f:Dir g:Sync BOOT:Menu";
         } else {
             hints = compact
-                ? "上下:選択 押:開 BOOT短:メニュー"
-                : "上下:選択  押:閲覧/開く  BOOT短:サブメニュー  BOOT長:再描画";
+                ? "U/D:Sel Push:Open BOOT:Menu"
+                : "U/D:Sel  Push:Open  BOOT:Menu  Hold:Refresh";
         }
         epd_gfx_draw_text_truncated(s_draw_fb, 10, bar_y + 4, w - 20, hints, f16, EPD_GFX_BLACK);
     }
@@ -1223,14 +1223,14 @@ static void render_ui(bool force_full)
             char mdl[64] = {0};
             get_gemini_model(mdl, sizeof(mdl));
             char hdr[96];
-            snprintf(hdr, sizeof(hdr), "Gemini 漢字変換 (%s)", mdl);
-            render_overlay_banner(hdr, "[1] 現在段落のみ変換   [2] ファイル全体を一括変換   [Esc] キャンセル");
+            snprintf(hdr, sizeof(hdr), "Gemini Kanji Convert (%s)", mdl);
+            render_overlay_banner(hdr, "[1] Paragraph only   [2] Entire file   [Esc] Cancel");
         }
     }
 
     if (s_overlay == OVERLAY_GEMINI_CONFIRM) {
-        render_overlay_banner("Gemini 漢字変換が完了しました",
-                              "[Enter/押] 確定して保存   [Esc/BOOT] 変換前に戻す (.history退避済)");
+        render_overlay_banner("Gemini Kanji conversion complete",
+                              "[Enter/Push] Accept & Save   [Esc/BOOT] Revert (.history saved)");
     } else if (s_overlay == OVERLAY_SEARCH_INPUT) {
         render_search_input_modal();
     } else if (s_overlay == OVERLAY_SEARCH_RESULTS) {
@@ -1240,7 +1240,7 @@ static void render_ui(bool force_full)
     }
 
     if (s_sync_banner[0] != '\0' && now < s_sync_banner_until_us) {
-        render_overlay_banner(s_banner_title[0] ? s_banner_title : "通知", s_sync_banner);
+        render_overlay_banner(s_banner_title[0] ? s_banner_title : "Notice", s_sync_banner);
     } else if (s_sync_banner[0] != '\0') {
         s_sync_banner[0] = '\0';
     }
@@ -1294,7 +1294,7 @@ static void gemini_status_notify(const char *msg, int64_t duration_us)
     if (s_view == APP_VIEW_EDITOR) {
         editor_set_toast(&s_editor, msg, esp_timer_get_time(), duration_us);
     } else {
-        show_banner("Gemini 漢字変換", msg, duration_us);
+        show_banner("Gemini Kanji Convert", msg, duration_us);
     }
 }
 
@@ -1303,7 +1303,7 @@ static void confirm_gemini_conversion(void)
     clear_kanji_rollback();
     save_current_document(s_view == APP_VIEW_EDITOR);
     if (s_view == APP_VIEW_READER) {
-        show_banner("Gemini 漢字変換", "変換を確定して保存しました", 2200000LL);
+        show_banner("Gemini Kanji Convert", "Conversion accepted and saved", 2200000LL);
     }
 }
 
@@ -1319,14 +1319,14 @@ static void rollback_gemini_conversion(void)
         }
     }
     clear_kanji_rollback();
-    gemini_status_notify("変換を取り消しました", 2200000LL);
+    gemini_status_notify("Conversion reverted", 2200000LL);
 }
 
 static void gemini_progress_cb(int cur, int total, void *ctx)
 {
     (void)ctx;
     char msg[64];
-    snprintf(msg, sizeof(msg), "Gemini 漢字変換中 (%d/%d)...", cur, total);
+    snprintf(msg, sizeof(msg), "Gemini converting (%d/%d)...", cur, total);
     gemini_status_notify(msg, 60000000LL);
     render_ui(false);
 }
@@ -1341,7 +1341,7 @@ static void run_gemini_conversion_impl(void *arg)
     char *orig_all = doc_buf_extract_all(&s_editor.doc, &orig_len);
     if (!orig_all || orig_len == 0) {
         free(orig_all);
-        gemini_status_notify("変換対象のテキストがありません", 2500000LL);
+        gemini_status_notify("No text to convert", 2500000LL);
         render_ui(false);
         return;
     }
@@ -1352,7 +1352,7 @@ static void run_gemini_conversion_impl(void *arg)
         gemini_kanji_find_paragraph_bounds(orig_all, orig_len, orig_cursor, &target_start, &target_end);
         if (target_end <= target_start) {
             free(orig_all);
-            gemini_status_notify("現在の段落は空です", 2500000LL);
+            gemini_status_notify("Current paragraph is empty", 2500000LL);
             render_ui(false);
             return;
         }
@@ -1362,13 +1362,13 @@ static void run_gemini_conversion_impl(void *arg)
     save_history_backup(orig_all, orig_len);
 
     /* 2. On-demand Wi-Fi connection */
-    gemini_status_notify("Wi-Fi 接続中...", 30000000LL);
+    gemini_status_notify("Connecting Wi-Fi...", 30000000LL);
     render_ui(false);
 
     esp_err_t werr = wifi_manager_connect(10000);
     if (werr != ESP_OK) {
         free(orig_all);
-        gemini_status_notify("Wi-Fi 接続失敗 (設定ポータルを確認)", 3500000LL);
+        gemini_status_notify("Wi-Fi connect failed (check Setup Portal)", 3500000LL);
         render_ui(false);
         return;
     }
@@ -1404,7 +1404,7 @@ static void run_gemini_conversion_impl(void *arg)
     if (cerr != ESP_OK || !converted) {
         free(converted);
         free(orig_all);
-        gemini_status_notify(err_msg[0] ? err_msg : "Gemini 変換失敗", 4000000LL);
+        gemini_status_notify(err_msg[0] ? err_msg : "Gemini conversion failed", 4000000LL);
         render_ui(false);
         return;
     }
@@ -1415,7 +1415,7 @@ static void run_gemini_conversion_impl(void *arg)
     if (!new_doc) {
         free(converted);
         free(orig_all);
-        gemini_status_notify("メモリ不足", 3000000LL);
+        gemini_status_notify("Out of memory", 3000000LL);
         render_ui(false);
         return;
     }
@@ -1456,7 +1456,7 @@ static void run_gemini_conversion(bool whole_document)
 
 static void set_sync_banner(const char *msg, int64_t duration_us)
 {
-    show_banner("Google Drive 双方向同期", msg, duration_us);
+    show_banner("Google Drive Sync", msg, duration_us);
 }
 
 static void gdrive_progress_cb(const char *status_msg, void *ctx)
@@ -1476,7 +1476,7 @@ static void today_progress_cb(const char *status_line, void *user_ctx)
 {
     (void)user_ctx;
     if (status_line && status_line[0]) {
-        show_banner("Calendar/Tasks 同期", status_line, 30000000LL);
+        show_banner("Calendar/Tasks Sync", status_line, 30000000LL);
         render_ui(false);
     }
 }
@@ -1491,12 +1491,12 @@ static void run_sync_impl(void *arg)
     clear_kanji_rollback();
 
     if (!sd_storage_is_mounted()) {
-        set_sync_banner("SD未マウント: 同期できません", 3000000LL);
+        set_sync_banner("SD not mounted: cannot sync", 3000000LL);
         render_ui(false);
         return;
     }
     if (!has_google_token_json()) {
-        set_sync_banner("Google OAuth未設定 (設定ポータルでtoken.json登録)", 4000000LL);
+        set_sync_banner("Google OAuth not set (register token.json in Portal)", 4000000LL);
         render_ui(false);
         return;
     }
@@ -1509,12 +1509,12 @@ static void run_sync_impl(void *arg)
     }
 
     /* 2. On-demand Wi-Fi connect (single session for Drive and/or Calendar+Tasks) */
-    set_sync_banner("Wi-Fi 接続中...", 30000000LL);
+    set_sync_banner("Connecting Wi-Fi...", 30000000LL);
     render_ui(false);
 
     esp_err_t werr = wifi_manager_connect(10000);
     if (werr != ESP_OK) {
-        set_sync_banner("Wi-Fi 接続失敗 (設定ポータルを確認)", 3500000LL);
+        set_sync_banner("Wi-Fi connect failed (check Setup Portal)", 3500000LL);
         render_ui(false);
         return;
     }
@@ -1602,37 +1602,37 @@ static void run_sync_impl(void *arg)
     if (mode == SYNC_MODE_TODAY_ONLY) {
         if (t_ok) {
             if (tsum.pushed_tasks > 0 || tsum.push_errors > 0) {
-                snprintf(banner, sizeof(banner), "Today同期完了 (予定%d / タスク%d / 送信%d)",
+                snprintf(banner, sizeof(banner), "Today sync OK (Ev:%d / Task:%d / Push:%d)",
                          tsum.event_count, tsum.task_count, tsum.pushed_tasks);
             } else {
-                snprintf(banner, sizeof(banner), "Today同期完了 (予定%d / タスク%d)",
+                snprintf(banner, sizeof(banner), "Today sync OK (Ev:%d / Task:%d)",
                          tsum.event_count, tsum.task_count);
             }
         } else {
-            snprintf(banner, sizeof(banner), "Today同期失敗: %.80s",
-                     tsum.error_msg[0] ? tsum.error_msg : "通信エラー");
+            snprintf(banner, sizeof(banner), "Today sync failed: %.80s",
+                     tsum.error_msg[0] ? tsum.error_msg : "Network error");
         }
     } else if (mode == SYNC_MODE_ALL) {
         if (d_err == ESP_OK && t_ok) {
-            snprintf(banner, sizeof(banner), "全同期完了 (Today: 予定%d/タスク%d)",
+            snprintf(banner, sizeof(banner), "All sync OK (Today Ev:%d/Task:%d)",
                      tsum.event_count, tsum.task_count);
         } else if (d_err == ESP_OK && !t_ok) {
-            snprintf(banner, sizeof(banner), "Drive完了 / Today失敗: %.64s",
-                     tsum.error_msg[0] ? tsum.error_msg : "エラー");
+            snprintf(banner, sizeof(banner), "Drive OK / Today failed: %.64s",
+                     tsum.error_msg[0] ? tsum.error_msg : "Error");
         } else if (d_err != ESP_OK && t_ok) {
-            snprintf(banner, sizeof(banner), "Today完了 / Drive失敗: %.64s",
-                     derr_msg[0] ? derr_msg : "エラー");
+            snprintf(banner, sizeof(banner), "Today OK / Drive failed: %.64s",
+                     derr_msg[0] ? derr_msg : "Error");
         } else {
-            snprintf(banner, sizeof(banner), "同期失敗: %.80s",
-                     derr_msg[0] ? derr_msg : (tsum.error_msg[0] ? tsum.error_msg : "通信エラー"));
+            snprintf(banner, sizeof(banner), "Sync failed: %.80s",
+                     derr_msg[0] ? derr_msg : (tsum.error_msg[0] ? tsum.error_msg : "Network error"));
         }
     } else {
         if (d_err == ESP_OK || dstats.summary[0] != '\0') {
             snprintf(banner, sizeof(banner), "%s",
-                     dstats.summary[0] ? dstats.summary : "Google Drive 同期完了");
+                     dstats.summary[0] ? dstats.summary : "Google Drive sync complete");
         } else {
             snprintf(banner, sizeof(banner), "%s",
-                     derr_msg[0] ? derr_msg : "Google Drive 同期失敗");
+                     derr_msg[0] ? derr_msg : "Google Drive sync failed");
         }
     }
 
@@ -1672,7 +1672,7 @@ static void todo_push_status_notify(const char *msg, int64_t duration_us)
     if (s_view == APP_VIEW_EDITOR) {
         editor_set_toast(&s_editor, msg, esp_timer_get_time(), duration_us);
     } else {
-        show_banner("Google Tasks 送信", msg, duration_us);
+        show_banner("Send #TODO to Tasks", msg, duration_us);
     }
 }
 
@@ -1692,17 +1692,17 @@ static void run_push_todos_impl(void *arg)
     clear_kanji_rollback();
 
     if (!sd_storage_is_mounted()) {
-        todo_push_status_notify("SD未マウント: 送信できません", 3000000LL);
+        todo_push_status_notify("SD not mounted: cannot send", 3000000LL);
         render_ui(false);
         return;
     }
     if (!has_google_token_json()) {
-        todo_push_status_notify("Google OAuth未設定 (設定ポータルでtoken.json登録)", 4000000LL);
+        todo_push_status_notify("Google OAuth not set (register token.json in Portal)", 4000000LL);
         render_ui(false);
         return;
     }
     if (s_in_trash_view || s_is_today_doc || s_editor.full_path[0] == '\0') {
-        todo_push_status_notify("通常ノートを開いた状態で実行してください", 3000000LL);
+        todo_push_status_notify("Open a regular note first", 3000000LL);
         render_ui(false);
         return;
     }
@@ -1718,14 +1718,14 @@ static void run_push_todos_impl(void *arg)
     char *orig_all = doc_buf_extract_all(&s_editor.doc, &orig_len);
     if (!orig_all || orig_len == 0) {
         free(orig_all);
-        todo_push_status_notify("#TODO に対象項目がありません", 2500000LL);
+        todo_push_status_notify("No #TODO items found", 2500000LL);
         render_ui(false);
         return;
     }
 
     if (today_extract_todos_from_markdown(orig_all, orig_len, time(NULL), NULL, 0) == 0) {
         free(orig_all);
-        todo_push_status_notify("#TODO に対象項目がありません", 2500000LL);
+        todo_push_status_notify("No #TODO items found", 2500000LL);
         render_ui(false);
         return;
     }
@@ -1733,12 +1733,12 @@ static void run_push_todos_impl(void *arg)
     /* Safety backup before removing pushed #TODO lines */
     save_history_backup(orig_all, orig_len);
 
-    todo_push_status_notify("Wi-Fi 接続中...", 30000000LL);
+    todo_push_status_notify("Connecting Wi-Fi...", 30000000LL);
     render_ui(false);
 
     if (wifi_manager_connect(10000) != ESP_OK) {
         free(orig_all);
-        todo_push_status_notify("Wi-Fi 接続失敗 (設定ポータルを確認)", 3500000LL);
+        todo_push_status_notify("Wi-Fi connect failed (check Setup Portal)", 3500000LL);
         render_ui(false);
         return;
     }
@@ -1799,13 +1799,13 @@ static void run_push_todos_impl(void *arg)
 
     char banner[160] = {0};
     if (psum.pushed_count > 0 && psum.error_count == 0) {
-        snprintf(banner, sizeof(banner), "TODO %d件をGoogleTasksへ送信しました", psum.pushed_count);
+        snprintf(banner, sizeof(banner), "Sent %d #TODO item(s) to Tasks", psum.pushed_count);
     } else if (psum.pushed_count > 0) {
-        snprintf(banner, sizeof(banner), "TODO %d/%d件送信 (失敗%d件)",
+        snprintf(banner, sizeof(banner), "Sent %d/%d #TODO (err:%d)",
                  psum.pushed_count, psum.found_count, psum.error_count);
     } else {
-        snprintf(banner, sizeof(banner), "TODO送信失敗: %.80s",
-                 psum.error_msg[0] ? psum.error_msg : "通信エラー");
+        snprintf(banner, sizeof(banner), "#TODO send failed: %.80s",
+                 psum.error_msg[0] ? psum.error_msg : "Network error");
     }
 
     todo_push_status_notify(banner, 4000000LL);
@@ -1931,18 +1931,18 @@ static void render_sleep_splash_screen(void)
     bool charging = pmic_is_charging();
 
     char doc_val[48];
-    if (sd_ok) snprintf(doc_val, sizeof(doc_val), "%u 件", (unsigned)doc_count);
-    else snprintf(doc_val, sizeof(doc_val), "SD 未マウント");
+    if (sd_ok) snprintf(doc_val, sizeof(doc_val), "%u files", (unsigned)doc_count);
+    else snprintf(doc_val, sizeof(doc_val), "SD not mounted");
 
     char upd_val[48];
     format_local_datetime(latest_mtime, "--", upd_val, sizeof(upd_val));
 
     char sync_val[48];
-    format_local_datetime((time_t)last_sync, "未同期", sync_val, sizeof(sync_val));
+    format_local_datetime((time_t)last_sync, "Not synced", sync_val, sizeof(sync_val));
 
     char bat_val[48];
     if (bat_pct >= 0) {
-        snprintf(bat_val, sizeof(bat_val), charging ? "%d%% (充電中)" : "%d%%", bat_pct);
+        snprintf(bat_val, sizeof(bat_val), charging ? "%d%% (Charging)" : "%d%%", bat_pct);
     } else {
         snprintf(bat_val, sizeof(bat_val), "--");
     }
@@ -1971,7 +1971,7 @@ static void render_sleep_splash_screen(void)
     epd_gfx_rounded_rect(s_draw_fb, card_x, card_y, card_w, card_h, 8, EPD_GFX_BLACK);
     epd_gfx_rounded_rect(s_draw_fb, card_x + 1, card_y + 1, card_w - 2, card_h - 2, 7, EPD_GFX_BLACK);
 
-    const char *labels[4] = { "ドキュメント数", "最終更新日時", "最終同期日時", "バッテリー" };
+    const char *labels[4] = { "Documents", "Last Modified", "Last Synced", "Battery" };
     const char *values[4] = { doc_val, upd_val, sync_val, bat_val };
     int row_h = 38;
     int ry = card_y + 12;
@@ -1996,9 +1996,9 @@ static void render_sleep_splash_screen(void)
         char footer[96];
         if (now_t >= 1700000000) {
             format_local_datetime(now_t, "", now_str, sizeof(now_str));
-            snprintf(footer, sizeof(footer), "SLEEP  |  %s  |  BOOT ボタンで復帰", now_str);
+            snprintf(footer, sizeof(footer), "SLEEP  |  %s  |  Press BOOT to wake", now_str);
         } else {
-            snprintf(footer, sizeof(footer), "SLEEP  |  BOOT ボタンで復帰");
+            snprintf(footer, sizeof(footer), "SLEEP  |  Press BOOT to wake");
         }
         int fw = epd_gfx_measure_text(f16, footer);
         epd_gfx_draw_text(s_draw_fb, (w - fw) / 2, card_y + card_h + 24, footer, f16, EPD_GFX_BLACK);
@@ -2019,17 +2019,17 @@ static void launch_setup_portal(void)
     epd_gfx_clear(s_draw_fb, EPD_GFX_WHITE);
     const epd_font_t *f24b = epd_jp_font_get("jp_24_bold");
     const epd_font_t *f20  = epd_jp_font_get("jp_20_reg");
-    if (f24b) epd_gfx_draw_text(s_draw_fb, 20, 24, "ESPresso-Deck 設定ポータル", f24b, EPD_GFX_BLACK);
+    if (f24b) epd_gfx_draw_text(s_draw_fb, 20, 24, "ESPresso-Deck Setup Portal", f24b, EPD_GFX_BLACK);
     if (f20) {
         epd_gfx_draw_text_wrapped(
             s_draw_fb, 20, 72, epd_gfx_width() - 40, epd_gfx_height() - 40,
             f20->line_height + 6, 0,
-            "スマホ・PCから以下のWi-Fiへ接続し、ブラウザで設定画面を開いてください。\n\n"
+            "Connect from a phone or PC to the Wi-Fi below and open the URL.\n\n"
             "SSID : ESPresso-Deck-Setup\n"
             "URL  : http://192.168.4.1\n\n"
-            "Wi-Fi / Gemini APIキー / モデル (gemini-3.8-flash等) /\n"
-            "Google Drive Folder ID / token.json を設定して保存すると再起動します。\n"
-            "(5分でタイムアウトします)",
+            "Configure Wi-Fi, Gemini API key, model (e.g. gemini-3.8-flash),\n"
+            "Google Drive Folder ID, and token.json. Device reboots on save.\n"
+            "(Times out in 5 minutes)",
             f20, EPD_GFX_BLACK, false);
     }
     epd_3in97_display_frame(s_draw_fb, false);
@@ -2287,11 +2287,11 @@ static void open_name_input_modal(name_op_t op, const char *orig_name)
 {
     if (s_in_trash_view) return;
     if (!sd_storage_is_mounted()) {
-        show_banner("ファイル操作", "SD未マウントのため実行できません", 2500000LL);
+        show_banner("File Operation", "SD card is not mounted", 2500000LL);
         return;
     }
     if (op == NAME_OP_NEW_DIR && sd_storage_path_depth(s_current_rel_dir) >= SD_MAX_DIR_DEPTH) {
-        show_banner("フォルダ作成制限", "フォルダは最大4階層まで作成できます", 2800000LL);
+        show_banner("Folder Limit", "Max folder depth is 4", 2800000LL);
         return;
     }
 
@@ -2319,7 +2319,7 @@ static void commit_name_input_modal(void)
 
     if (s_name_op == NAME_OP_NEW_DIR) {
         if (!sd_storage_validate_ascii_name(s_name_input, false)) {
-            show_banner("フォルダ名エラー", "英数字と - _ のみ使用できます (空不可)", 3000000LL);
+            show_banner("Invalid Folder Name", "Use ASCII letters, digits, - or _ only", 3000000LL);
             return;
         }
         char full[448];
@@ -2328,11 +2328,11 @@ static void commit_name_input_modal(void)
         if (err == ESP_OK) {
             refresh_file_list();
             select_entry_by_name(s_name_input);
-            show_banner("フォルダ作成", "新規フォルダを作成しました", 2000000LL);
+            show_banner("New Folder", "Folder created", 2000000LL);
         } else if (err == ESP_ERR_INVALID_STATE) {
-            show_banner("フォルダ作成", "同名のフォルダまたはファイルが既に存在します", 3000000LL);
+            show_banner("New Folder", "Name already exists", 3000000LL);
         } else {
-            show_banner("フォルダ作成", "フォルダの作成に失敗しました", 3000000LL);
+            show_banner("New Folder", "Failed to create folder", 3000000LL);
         }
         return;
     }
@@ -2340,7 +2340,7 @@ static void commit_name_input_modal(void)
     if (s_name_op == NAME_OP_RENAME_FILE) {
         char norm[SD_FILENAME_MAX];
         if (!sd_storage_normalize_doc_name(s_name_input, s_name_orig, norm, sizeof(norm))) {
-            show_banner("文書名エラー", "英数字と - _ . のみ使用できます", 3000000LL);
+            show_banner("Invalid File Name", "Use ASCII letters, digits, -, _, or .", 3000000LL);
             return;
         }
         if (strcmp(norm, s_name_orig) == 0) return;
@@ -2355,18 +2355,18 @@ static void commit_name_input_modal(void)
             sync_editor_path_after_rename_file(old_full, norm, new_full);
             refresh_file_list();
             select_entry_by_name(norm);
-            show_banner("文書名変更", "文書名を変更しました", 2000000LL);
+            show_banner("Rename File", "File renamed", 2000000LL);
         } else if (err == ESP_ERR_INVALID_STATE) {
-            show_banner("文書名変更", "同名のファイルが既に存在します", 3000000LL);
+            show_banner("Rename File", "File already exists", 3000000LL);
         } else {
-            show_banner("文書名変更", "文書名の変更に失敗しました", 3000000LL);
+            show_banner("Rename File", "Failed to rename file", 3000000LL);
         }
         return;
     }
 
     if (s_name_op == NAME_OP_RENAME_DIR) {
         if (!sd_storage_validate_ascii_name(s_name_input, false)) {
-            show_banner("フォルダ名エラー", "英数字と - _ のみ使用できます (空不可)", 3000000LL);
+            show_banner("Invalid Folder Name", "Use ASCII letters, digits, - or _ only", 3000000LL);
             return;
         }
         if (strcmp(s_name_input, s_name_orig) == 0) return;
@@ -2381,11 +2381,11 @@ static void commit_name_input_modal(void)
             sync_editor_path_after_rename_dir(old_full, new_full);
             refresh_file_list();
             select_entry_by_name(s_name_input);
-            show_banner("フォルダ名変更", "フォルダ名を変更しました", 2000000LL);
+            show_banner("Rename Folder", "Folder renamed", 2000000LL);
         } else if (err == ESP_ERR_INVALID_STATE) {
-            show_banner("フォルダ名変更", "同名のフォルダが既に存在します", 3000000LL);
+            show_banner("Rename Folder", "Folder already exists", 3000000LL);
         } else {
-            show_banner("フォルダ名変更", "フォルダ名の変更に失敗しました", 3000000LL);
+            show_banner("Rename Folder", "Failed to rename folder", 3000000LL);
         }
     }
 }
@@ -2394,14 +2394,14 @@ static void open_move_folder_modal(const sd_file_entry_t *ent)
 {
     if (s_in_trash_view || !ent || ent->is_dir) return;
     if (!sd_storage_is_mounted()) {
-        show_banner("フォルダ移動", "SD未マウントのため実行できません", 2500000LL);
+        show_banner("Move to Folder", "SD card is not mounted", 2500000LL);
         return;
     }
 
     s_move_dir_count = 0;
     if (sd_storage_list_all_dirs(SD_NOTES_DIR, s_move_dirs, 32, &s_move_dir_count) != ESP_OK ||
         s_move_dir_count <= 1) {
-        show_banner("フォルダ移動", "移動先フォルダがありません (f でフォルダ作成)", 3000000LL);
+        show_banner("Move to Folder", "No target folders (press f to create)", 3000000LL);
         return;
     }
 
@@ -2425,7 +2425,7 @@ static void commit_move_folder_modal(void)
 
     const char *dst_rel = s_move_dirs[s_move_dir_cursor];
     if (strcmp(dst_rel, s_current_rel_dir) == 0) {
-        show_banner("フォルダ移動", "現在と同じフォルダです", 1800000LL);
+        show_banner("Move to Folder", "Already in this folder", 1800000LL);
         return;
     }
 
@@ -2442,11 +2442,11 @@ static void commit_move_folder_modal(void)
     if (err == ESP_OK) {
         sync_editor_path_after_rename_file(old_full, s_move_file_name, new_full);
         refresh_file_list();
-        show_banner("フォルダ移動", "ドキュメントを移動しました", 2000000LL);
+        show_banner("Move to Folder", "Document moved", 2000000LL);
     } else if (err == ESP_ERR_INVALID_STATE) {
-        show_banner("フォルダ移動", "移動先に同名ファイルが存在します", 3000000LL);
+        show_banner("Move to Folder", "File exists in destination", 3000000LL);
     } else {
-        show_banner("フォルダ移動", "ファイルの移動に失敗しました", 3000000LL);
+        show_banner("Move to Folder", "Failed to move file", 3000000LL);
     }
 }
 
@@ -2454,7 +2454,7 @@ static void open_delete_modal(const sd_file_entry_t *ent)
 {
     if (s_in_trash_view || !ent) return;
     if (!sd_storage_is_mounted()) {
-        show_banner("削除エラー", "SD未マウントのため実行できません", 2500000LL);
+        show_banner("Delete Error", "SD card is not mounted", 2500000LL);
         return;
     }
 
@@ -2462,7 +2462,7 @@ static void open_delete_modal(const sd_file_entry_t *ent)
         char dir_full[448];
         build_current_item_path(ent->name, dir_full, sizeof(dir_full));
         if (!sd_storage_is_dir_empty(dir_full)) {
-            show_banner("フォルダ削除不可", "中身が空のフォルダのみ削除できます", 2800000LL);
+            show_banner("Cannot Delete Folder", "Only empty folders can be deleted", 2800000LL);
             return;
         }
         s_del_is_file = false;
@@ -2496,12 +2496,12 @@ static void commit_delete_modal(void)
             sd_storage_auto_purge_trash_if_needed(&purged);
             refresh_file_list();
             if (purged > 0) {
-                show_banner("ゴミ箱へ移動", "移動完了 (容量90%超のため古いゴミを自動削除)", 3000000LL);
+                show_banner("Move to Trash", "Moved to Trash (auto-purged old trash >90%)", 3000000LL);
             } else {
-                show_banner("ゴミ箱へ移動", "ゴミ箱へ移動しました (サブメニューから復元可能)", 2500000LL);
+                show_banner("Move to Trash", "Moved to Trash (restore from menu)", 2500000LL);
             }
         } else {
-            show_banner("ゴミ箱エラー", "ゴミ箱への移動に失敗しました", 3000000LL);
+            show_banner("Trash Error", "Failed to move to Trash", 3000000LL);
         }
         return;
     }
@@ -2509,11 +2509,11 @@ static void commit_delete_modal(void)
     esp_err_t err = sd_storage_remove_empty_dir(full);
     if (err == ESP_OK) {
         refresh_file_list();
-        show_banner("フォルダ削除", "空フォルダを削除しました", 2000000LL);
+        show_banner("Delete Folder", "Empty folder deleted", 2000000LL);
     } else if (err == ESP_ERR_INVALID_STATE) {
-        show_banner("フォルダ削除不可", "中身が空のフォルダのみ削除できます", 2800000LL);
+        show_banner("Cannot Delete Folder", "Only empty folders can be deleted", 2800000LL);
     } else {
-        show_banner("フォルダ削除", "フォルダの削除に失敗しました", 3000000LL);
+        show_banner("Delete Folder", "Failed to delete folder", 3000000LL);
     }
 }
 
@@ -2523,7 +2523,7 @@ static void open_search_input_modal(bool is_global)
 {
     if (!has_kbd()) return;
     if (is_global && !sd_storage_is_mounted()) {
-        show_banner("全ノート検索", "SD未マウントのため検索できません", 2500000LL);
+        show_banner("Search All Notes", "SD not mounted: cannot search", 2500000LL);
         return;
     }
     s_search_is_global = is_global;
@@ -2544,9 +2544,9 @@ static void run_doc_search(bool forward, bool from_cursor)
     size_t qlen = strlen(s_last_search_query);
     if (dlen == 0 || qlen == 0) {
         if (s_view == APP_VIEW_EDITOR) {
-            editor_set_toast(&s_editor, "検索対象の本文が空です", esp_timer_get_time(), 2200000LL);
+            editor_set_toast(&s_editor, "Document is empty", esp_timer_get_time(), 2200000LL);
         } else {
-            show_banner("ドキュメント内検索", "本文が空です", 2200000LL);
+            show_banner("Find in Document", "Document is empty", 2200000LL);
         }
         return;
     }
@@ -2572,10 +2572,10 @@ static void run_doc_search(bool forward, bool from_cursor)
         size_t found = 0;
         if (doc_buf_find(&s_editor.doc, s_last_search_query, start_pos, forward, true, &found)) {
             editor_set_selection(&s_editor, found, found + qlen);
-            editor_set_toast(&s_editor, "見つかりました (F3:次 / Shift+F3:前)",
+            editor_set_toast(&s_editor, "Found (F3:Next / Shift+F3:Prev)",
                              esp_timer_get_time(), 2500000LL);
         } else {
-            editor_set_toast(&s_editor, "見つかりませんでした", esp_timer_get_time(), 2500000LL);
+            editor_set_toast(&s_editor, "Not found", esp_timer_get_time(), 2500000LL);
         }
         return;
     }
@@ -2600,11 +2600,11 @@ static void run_doc_search(bool forward, bool from_cursor)
         s_reader_page = reader_doc_page_for_permille(&s_reader, pm);
         s_reader_task_cursor = -1;
         char msg[80];
-        snprintf(msg, sizeof(msg), "該当箇所へ移動 (P.%u/%u)  n:次 / N:前",
+        snprintf(msg, sizeof(msg), "Found (P.%u/%u)  n:Next / N:Prev",
                  (unsigned)(s_reader_page + 1), (unsigned)reader_doc_page_count(&s_reader));
-        show_banner("ドキュメント内検索", msg, 2500000LL);
+        show_banner("Find in Document", msg, 2500000LL);
     } else {
-        show_banner("ドキュメント内検索", "見つかりませんでした", 2500000LL);
+        show_banner("Find in Document", "Not found", 2500000LL);
     }
 }
 
@@ -2632,7 +2632,7 @@ static void commit_search_input_modal(void)
         sd_storage_global_search(SD_NOTES_DIR, s_last_search_query,
                                  s_search_hits, SD_SEARCH_MAX_RESULTS, &s_search_hit_count);
         if (s_search_hit_count == 0) {
-            show_banner("全ノート検索", "一致するノートが見つかりませんでした", 2500000LL);
+            show_banner("Search All Notes", "No matching notes found", 2500000LL);
         } else {
             s_search_hit_cursor = 0;
             s_overlay = OVERLAY_SEARCH_RESULTS;
@@ -2673,7 +2673,7 @@ static void open_search_hit(const sd_search_hit_t *hit, bool force_reader)
     char *buf = NULL;
     size_t len = 0;
     if (sd_storage_read_file(full, &buf, &len, DOC_BUF_MAX_CAPACITY - 4096) != ESP_OK || !buf) {
-        show_banner("読込エラー", "検索結果ファイルを開けませんでした", 2500000LL);
+        show_banner("Read Error", "Failed to open search result", 2500000LL);
         return;
     }
 
@@ -2738,8 +2738,8 @@ static bool disconnect_ble_keyboard(void)
     }
     ble_hid_kbd_disconnect();
     clamp_file_cursor();
-    show_banner("BLE キーボード",
-                left_editor ? "保存してリーダーへ切替・BLE切断しました" : "BLE キーボードを切断しました",
+    show_banner("BLE Keyboard",
+                left_editor ? "Saved, switched to Reader, BLE disconnected" : "BLE keyboard disconnected",
                 2500000LL);
     return left_editor;
 }
@@ -2869,10 +2869,10 @@ static void execute_submenu_action(void)
                                                   restored_name, sizeof(restored_name)) == ESP_OK) {
                     refresh_file_list();
                     char msg[192];
-                    snprintf(msg, sizeof(msg), "'%s' をノート一覧へ復元しました", restored_name);
-                    show_banner("ゴミ箱から復元", msg, 2500000LL);
+                    snprintf(msg, sizeof(msg), "Restored '%s' to Notes", restored_name);
+                    show_banner("Restore from Trash", msg, 2500000LL);
                 } else {
-                    show_banner("復元エラー", "ファイルの復元に失敗しました", 2500000LL);
+                    show_banner("Restore Error", "Failed to restore file", 2500000LL);
                 }
             }
             break;
@@ -2961,9 +2961,9 @@ static void execute_submenu_action(void)
         case SUB_ACT_BLE_SCAN:
             ble_hid_kbd_start_scan(20);
             if (s_view == APP_VIEW_EDITOR) {
-                editor_set_toast(&s_editor, "BLEキーボードをスキャン中...", esp_timer_get_time(), 3000000LL);
+                editor_set_toast(&s_editor, "Scanning BLE keyboard...", esp_timer_get_time(), 3000000LL);
             } else {
-                show_banner("BLE キーボード", "キーボードをスキャン中 (20秒)...", 3000000LL);
+                show_banner("BLE Keyboard", "Scanning BLE keyboard (20s)...", 3000000LL);
             }
             break;
         case SUB_ACT_BLE_DISCONNECT:
@@ -3562,7 +3562,7 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
                     open_move_folder_modal(sel);
                     *out_need_render = true;
                 } else if (sel && sel->is_dir) {
-                    show_banner("フォルダ移動", "移動はドキュメントのみ対応しています", 2500000LL);
+                    show_banner("Move to Folder", "Only documents can be moved", 2500000LL);
                     *out_need_render = true;
                 }
             }
@@ -3572,7 +3572,7 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
                     open_delete_modal(sel);
                     *out_need_render = true;
                 } else if (sel) {
-                    show_banner("削除", "ファイル削除はサブメニューから実行してください", 2500000LL);
+                    show_banner("Delete", "Use the menu to move files to Trash", 2500000LL);
                     *out_need_render = true;
                 }
             }
@@ -3650,13 +3650,13 @@ static void handle_kbd_event(const kbd_event_t *evt, bool *out_need_render, bool
             return;
         case EDITOR_ACTION_BLE_SCAN:
             ble_hid_kbd_start_scan(20);
-            editor_set_toast(&s_editor, "BLEキーボードをスキャン中...", esp_timer_get_time(), 3000000LL);
+            editor_set_toast(&s_editor, "Scanning BLE keyboard...", esp_timer_get_time(), 3000000LL);
             *out_need_render = true;
             return;
         case EDITOR_ACTION_BLE_CLEAR_BONDS:
             ble_hid_kbd_clear_bonds();
             ble_hid_kbd_start_scan(20);
-            editor_set_toast(&s_editor, "BLEボンド消去・再スキャン中", esp_timer_get_time(), 3000000LL);
+            editor_set_toast(&s_editor, "Cleared BLE bonds; rescanning...", esp_timer_get_time(), 3000000LL);
             *out_need_render = true;
             return;
         case EDITOR_ACTION_SEARCH:
@@ -3843,7 +3843,7 @@ static void handle_button_event(const input_event_t *evt)
                     disconnect_ble_keyboard();
                 } else {
                     ble_hid_kbd_start_scan(20);
-                    show_banner("BLE キーボード", "キーボードをスキャン中 (20秒)...", 3000000LL);
+                    show_banner("BLE Keyboard", "Scanning BLE keyboard (20s)...", 3000000LL);
                 }
                 render_ui(false);
             } else if (s_view == APP_VIEW_READER) {
@@ -4038,7 +4038,7 @@ void app_main(void)
     esp_err_t ble_err = ble_hid_kbd_init(s_kbd_queue);
     if (ble_err != ESP_OK) {
         ESP_LOGE(TAG, "BLE HID init failed: %s", esp_err_to_name(ble_err));
-        editor_set_toast(&s_editor, "BLE初期化失敗", esp_timer_get_time(), 4000000LL);
+        editor_set_toast(&s_editor, "BLE init failed", esp_timer_get_time(), 4000000LL);
         render_ui(false);
     }
 
